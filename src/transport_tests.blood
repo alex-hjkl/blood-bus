@@ -86,7 +86,7 @@ test "failed authentication releases attached socket" {
             std.sys.Net.send(b, "REJECTED EXTERNAL\r\n")?
             authenticate(mut c, "", std.sys.Clock.now() + 1_000_000_000)?
             false
-        } catch { Error.Auth => true, _ => ? }
+        } catch { Error.Auth(.Challenge) => true, _ => ? }
         assert failed
         let data = std.bytes.Bytes.with_capacity(32)
         assert std.sys.Net.recv_upto(b, mut data, 32)? == 16
@@ -144,7 +144,7 @@ test "queue overflow is terminal" {
         let full = try {
             let _ = c.request(driver("Hello", "", []), std.sys.Clock.now() + 1_000_000_000)?
             false
-        } catch { Error.Limit => true, _ => ? }
+        } catch { Error.Limit(.Queue) => true, _ => ? }
         assert full
         assert c.broken
         assert c.queued.len() == 64
@@ -173,11 +173,11 @@ test "NO_REPLY_EXPECTED suppresses reply but preserves signal" {
         defer std.sys.Net.close_quiet(move b)
         let c = attach(move a)?
         defer Connection.close(move c)
-        let m = driver("Hello", "", [])
+        let m = driver("Hello", "", []).msg
         m.serial = 9
         m.flags = 1
         let event = Event { path: "/test", interface: "org.test.A", member: "Changed" }
-        let response = Response { reply: m.answer("", []), changed: .Some(event.signal("", [])) }
+        let response = Response { reply: m.answer("", []), changed: .Some(event.signal_typed("", [])) }
         c.respond(m, move response, std.sys.Clock.now() + 1_000_000_000)?
         assert c.next == 2
         let data = std.bytes.Bytes.with_capacity(128)
@@ -227,7 +227,7 @@ test "well known calls pin the owner and ignore unrelated senders" {
         std.sys.Net.send(peer.fd, encode(reply)?)?
         let p = Proxy { destination: "org.test.A", path: "/test", interface: "org.test.A" }
         let until = std.sys.Clock.now() + 1_000_000_000
-        assert c.request(p.call("Play", "", []), until)?.sender == ":1.42"
+        assert c.request(p.call_typed("Play", "", []), until)?.sender == ":1.42"
         assert c.receive(until)?.sender == ":1.43"
         assert peer.receive(until)?.member == "GetNameOwner"
         assert peer.receive(until)?.destination == ":1.42"
@@ -254,17 +254,17 @@ test "activation retries owner lookup unless NO_AUTO_START is set" {
         let p = Proxy { destination: "org.test.A", path: "/test", interface: "org.test.A" }
         let missing = Message { kind: .Fault, error: "org.freedesktop.DBus.Error.NameHasNoOwner",
             sender: "org.freedesktop.DBus", reply: 1 }
-        let _ = peer.send(missing.clone(), until)?
-        let no_start = p.call("Play", "", [])
-        no_start.flags = 2
+        let _ = peer.send(Outgoing { msg: missing.clone() }, until)?
+        let no_start = p.call_typed("Play", "", [])
+        no_start = no_start.with_flags(2)
         assert c.request(move no_start, until)?.kind == Kind.Fault
         assert peer.receive(until)?.member == "GetNameOwner"
         missing.reply = 2
-        let _ = peer.send(move missing, until)?
-        let _ = peer.send(Message { kind: .Return, sender: "org.freedesktop.DBus", reply: 3, sig: "u", body: [.U32(1)] }, until)?
-        let _ = peer.send(Message { kind: .Return, sender: "org.freedesktop.DBus", reply: 4, sig: "s", body: [.Text(":1.9")] }, until)?
-        let _ = peer.send(Message { kind: .Return, sender: ":1.9", reply: 5 }, until)?
-        assert c.request(p.call("Play", "", []), until)?.sender == ":1.9"
+        let _ = peer.send(Outgoing { msg: move missing }, until)?
+        let _ = peer.send(Outgoing { msg: Message { kind: .Return, sender: "org.freedesktop.DBus", reply: 3, sig: "u", body: [.U32(1)] } }, until)?
+        let _ = peer.send(Outgoing { msg: Message { kind: .Return, sender: "org.freedesktop.DBus", reply: 4, sig: "s", body: [.Text(":1.9")] } }, until)?
+        let _ = peer.send(Outgoing { msg: Message { kind: .Return, sender: ":1.9", reply: 5 } }, until)?
+        assert c.request(p.call_typed("Play", "", []), until)?.sender == ":1.9"
         assert peer.receive(until)?.member == "GetNameOwner"
         assert peer.receive(until)?.member == "StartServiceByName"
         assert peer.receive(until)?.member == "GetNameOwner"
@@ -278,15 +278,84 @@ test "respond rejects mismatched destinations and invalid reply kinds" {
         defer std.sys.Net.close_quiet(move b)
         let c = attach(move a)?
         defer Connection.close(move c)
-        let m = driver("Hello", "", [])
+        let m = driver("Hello", "", []).msg
         m.sender = ":1.4"
         m.serial = 9
         for i in 0..2 {
             let response = m.success()
-            if i == 0 { response.reply.destination = ":1.5" } else { response.reply.kind = .Call }
+            if i == 0 { response.reply.msg.destination = ":1.5" } else { response.reply.msg.kind = .Call }
             let rejected = try { c.respond(m, move response, 0)?; false } catch { Error.Type => true, _ => ? }
             assert rejected
         }
         assert c.next == 1
+    }
+}
+
+test "sustained interleaved signals drain FIFO and release both budgets" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let (c, peer) = attached_pair(move a, move b)?
+        defer Connection.close(move c)
+        defer Connection.close(move peer)
+        let event = Event { path: "/", interface: "org.test.A", member: "Tick" }
+        let until = std.sys.Clock.now() + 10_000_000_000
+        for round in 0..64u64 {
+            for i in 0..32u64 {
+                let _ = peer.send(event.signal([.U64(round * 32 + i)])?, until)?
+            }
+            let _ = peer.send(Outgoing { msg: Message { kind: .Return, sender: "org.freedesktop.DBus", reply: (round + 1).to_u32() } }, until)?
+            let _ = c.request(driver("ListNames", "", []), until)?
+            let _ = peer.receive(until)?
+            assert c.nodes == 32
+            for i in 0..32u64 {
+                let m = c.receive(until)?
+                let .U64(value) = m.body[0] else { fail Error.Type }
+                assert value == round * 32 + i
+            }
+            assert c.pending == 0 && c.nodes == 0
+            assert c.try_receive()? is .Pending
+        }
+    }
+}
+
+test "stalled peer times out and leaves write side terminal" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let data = std.bytes.Bytes.zeroed(65536)
+        let full = false
+        for _i in 0..512 {
+            match (try std.sys.Net.send_from(c.fd, data, 0)) {
+                .Err(e) if e.kind is .WouldBlock => { full = true; break },
+                .Err(e) => fail e,
+                .Ok(_) => continue,
+            }
+        }
+        assert full
+        let expired = try {
+            let _ = c.send(driver("Hello", "", []), std.sys.Clock.now() + 5_000_000)?
+            false
+        } catch { Error.Timeout => true, _ => ? }
+        assert expired && c.broken
+    }
+}
+
+test "aggregate node limit rejects a second small but expanded frame" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let bytes = encode(sample("aq", [.Array([])]))?
+        bytes.put_u32_le(4, (MAX_VALUES + 4).to_u32())
+        bytes.put_u32_le(bytes.len() - 4, MAX_VALUES.to_u32())
+        bytes.push_bytes(std.bytes.Bytes.zeroed(MAX_VALUES))
+        enqueue(mut c, decode(bytes)?)?
+        assert c.nodes == MAX_VALUES / 2 + 1
+        let next = decode(bytes)?
+        assert (try enqueue(mut c, move next)) is .Err(.Limit(.Queue))
+        assert c.broken && c.queued.len() == 1
     }
 }

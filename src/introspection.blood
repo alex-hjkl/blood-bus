@@ -32,9 +32,10 @@ pub fn Object.method(mut o: Object, move spec: Method) fails { Error } {
 }
 
 priv fn arguments(mut xml: str, s: str, direction: str) fails { Error } {
+    let ends = layout(s, false)?
     let i: u64 = 0
     while i < s.len {
-        let end = end_type(s, i, 0, 0, false)?
+        let end = ends[i].to_u64()
         xml.push("<arg type='${s[i..end]}' direction='$direction'/>")
         i = end
     }
@@ -88,4 +89,21 @@ pub fn Object.route(mut o: Object, m: Message) -> Option<Response> fails { Error
         }
     }
     .Some(o.handle(m)?)
+}
+
+/// Declare a method with no arguments or return values.
+pub fn Object.command(mut o: Object, move interface: str, move member: str) fails { Error } {
+    o.method(Method { interface, member })?
+}
+
+/// Answer a routed application call using its declared output signature.
+/// Encoding checks the supplied values before any reply bytes are sent.
+pub fn Object.answer(o: Object, m: Message, move body: Vec<Value>) -> Response fails { Error } {
+    if m.kind != Kind.Call || m.path != o.path || builtin(m.interface) { fail Error.Type }
+    for spec in o.methods {
+        if spec.interface == m.interface && spec.member == m.member && spec.input == m.sig {
+            return Response { reply: m.answer(spec.output.clone(), move body) }
+        }
+    }
+    fail Error.Name
 }

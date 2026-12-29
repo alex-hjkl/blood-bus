@@ -7,10 +7,16 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p bin
 cp -R src examples "$work/"
+cp checks/*.blood "$work/examples/"
 sed '/toolchain:/d' package.blood > "$work/package.blood"
 { echo 'Workspace { members: [".", "examples"]'; grep 'toolchain:' package.blood; echo '}'; } > "$work/workspace.blood"
 cd "$work"
 blood check
-for example in list mpris notify control tray; do
+if [[ ${1:-} == --bench ]]; then
+    shift
+    blood bench "$@"
+    exit 0
+fi
+for example in list mpris notify control tray roundtrip latency desktop; do
     blood build "demo.$example.main" "$@" -o "$root/bin/$example"
 done

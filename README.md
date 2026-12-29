@@ -6,7 +6,7 @@ A Linux D-Bus library in Blood. Import the package as `bus`. The library has no 
 
 ## Build and verify
 
-On Linux x86-64, use a recent Clang and its matching compiler-rt. The following packages are for Ubuntu 24.04. Only the test suite uses playerctl, D-Bus tools, Python and GLib.
+On Linux x86-64 or ARM64, use a recent Clang and its matching compiler-rt. The following packages are for Ubuntu 24.04. Only the test suite uses playerctl, D-Bus tools, Python and GLib.
 
 ```sh
 sudo apt-get install build-essential git curl clang-18 libclang-rt-18-dev lld-18 \
@@ -16,7 +16,7 @@ export PATH="$PWD/.tools:$PATH" BLOOD_CC=clang-18
 BLOOD_NO_VERDICT_CACHE=1 make verify
 ```
 
-The installer verifies the release archive's SHA-256. If Blood 0.0.26 is already on PATH, skip the installer. On other architectures, install the matching official distribution. Only Linux x86-64 has been exercised here.
+The installer verifies the release archive's SHA-256. If Blood 0.0.26 is already on PATH, skip the installer. Only Linux x86-64 has been exercised here.
 
 | Command | Coverage |
 | --- | --- |
@@ -25,12 +25,25 @@ The installer verifies the release archive's SHA-256. If Blood 0.0.26 is already
 | `make test` | Development and optimized tests |
 | `make safety` | Both guard directions, ASan, UBSan and TSan |
 | `make fuzz FUZZ=10000` | Blood VM search per tape target. Replay failures with `blood test --replay TOKEN` |
-| `make examples` | Build all five programs under `bin/` |
+| `make examples` | Build the five examples and verification tools under `bin/` |
 | `make interop` | Build and test using a fresh `dbus-run-session` with a 30-second outer timeout |
 | `make bench` | Optimized statistical codec benchmarks |
 | `make verify` | All of the above |
+| `make desktop` | Optional read-only GetCapabilities on an already running desktop notification service |
 
 The library stays a standalone package so the compiler pin lives in its manifest. Blood disallows pins on workspace members. [The example builder](scripts/examples.sh) copies the sources into a temporary workspace, moves the pin to that workspace's root, then builds a separate consumer. It removes the workspace on exit. Use `scripts/examples.sh --dev && scripts/interop.sh` for dev interoperability.
+
+## Migrating from 0.1
+
+Version 0.2 changes the public API. Calls, signals and responses produce an opaque `Outgoing`. A received `Message` exposes borrowed data through methods such as `body()` and `sender()`. Only the transport assigns serials. For standalone framing use `out.frame(1)?`. To set header flags use `out.with_flags(flags)`. To address a signal use `out.to(destination)?`.
+
+| Operation | Inferred | Explicit |
+| --- | --- | --- |
+| Call | `proxy.call("Play", [])?` | `proxy.call_typed("Reset", "as", [.Array([])])` |
+| Property | `proxy.set("Volume", .Double(0.5))?` | `proxy.set_typed("Names", "as", .Array([]))` |
+| Signal | `event.signal([.Bool(true)])?` | `event.signal_typed("as", [.Array([])])` |
+
+The first element determines the array signature. Empty arrays require explicit types except for `.Bytes([])`. Use `.Entry` for dictionary pairs and `.Record` for structs. The encoder checks all elements before writing the frame. Variants carry their own signature.
 
 ## Calling a service
 
@@ -49,24 +62,30 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
             path: "/org/mpris/MediaPlayer2",
             interface: "org.mpris.MediaPlayer2.Player"
         }
-        let result = c.request(proxy.call("Play", "", []), until)?
-        if result.kind == bus.Kind.Fault { fail bus.Error.Remote }
+        let result = c.request(proxy.call("Play", [])?, until)?
+        result.check()?
     }
 }
 ```
 
 - `session` reads `DBUS_SESSION_BUS_ADDRESS`. `system` reads `DBUS_SYSTEM_BUS_ADDRESS` with a default of `unix:path=/run/dbus/system_bus_socket`. `connect` takes an explicit address. `register` consumes an already connected, unauthenticated Unix stream.
 - Use absolute deadlines from `std.sys.Clock.now()` in nanoseconds. A deadline spans every transfer in the operation. The initial dial fails promptly with an I/O error if the Unix listener backlog is full. A read timeout retains partial bytes. Reconnect after write failure, decoding failure, queue overflow or disconnect. A timeout does not cancel a remote operation. Avoid blind retries of side effects.
-- `request` returns the complete reply. Inspect `kind`, `error`, `sig` and `body`. A remote error is a `Kind.Fault` message. Protocol failures raise `bus.Error`, system failures raise `std.sys.IoError`. For well-known services, `request` first resolves and pins the owner. This adds a driver round trip and can return a lookup or activation error before the method is sent. Pass a known unique destination to skip resolution. The convenience operations `claim` and `set_match` map unsuccessful driver replies to `Error.Remote`.
-- Use `proxy.get("Volume")`, `proxy.get_all()` and `proxy.set("Volume", "d", .Double(0.5))` to build property calls. `bus.driver` builds standard daemon calls. `set_match` adds or removes a literal match rule. Validate the received sender, path, interface, member and signature for your application.
-- For interleaved calls and services, use `send` and `receive`. Match the returned serial against `reply` on returns and errors. The synchronous `request` queues unrelated traffic, so it cannot service a reentrant callback while waiting. A single owner must drive each connection. A borrowed socket is available through `socket()`. Use `try_receive()` until `.Pending` before waiting for readability. Process `.Ready(m)` and retry on `.Progress`, yielding to other work as needed. Each step attempts at most one nonblocking read. Sends can wait for writability. The pure codec is available for applications supplying their own transport.
+- `request` returns the complete reply. Inspect `kind()`, `error()`, `sig()` and `body()`. A remote error is a `Kind.Fault` message. Protocol failures raise `bus.Error`, system failures raise `std.sys.IoError`. For well-known services, `request` first resolves and pins the owner. This adds a driver round trip and can return a lookup or activation error before the method is sent. Pass a known unique destination to skip resolution. For repeated calls use `let pinned = c.pin(proxy, until)?`. This resolves an existing owner once, without activation. Pin again after an owner change.
+- Use `proxy.get("Volume")`, `proxy.get_all()` and `proxy.set("Volume", .Double(0.5))?` to build property calls. `bus.driver` builds standard daemon calls. `set_match` adds or removes a literal match rule. Validate the received sender, path, interface, member and signature for your application.
+- For interleaved calls and services, use `send` and `receive`. Match the returned serial against `reply()` on returns and errors. The synchronous `request` queues unrelated traffic, so it cannot service a reentrant callback while waiting. A single owner must drive each connection. A borrowed socket is available through `socket()`. Use `try_receive()` until `.Pending` before waiting for readability. Process `.Ready(m)` and retry on `.Progress`, yielding to other work as needed. Each step attempts at most one nonblocking read. Sends can wait for writability. The pure codec is available for applications supplying their own transport.
+
+## Diagnostics
+
+Call `reply.check()?` to raise `Error.Fault { name, reason }` on remote errors. The reason is the first string argument if present. Inspect the original message for other error data. `claim`, `pin` and `set_match` propagate driver faults. `Error.Remote` indicates an unexpected result.
+
+`InvalidBoolean`, `InvalidText`, `Padding` and `Truncated` carry byte offsets. `HeaderField` identifies the field offset and code. `Mismatch` gives the index within the current signature and the expected and actual type codes. `Auth` identifies the handshake stage and `Limit` identifies the exhausted resource. Treat remote error text as untrusted.
 
 ## Exporting an object
 
 1. Claim a name with `c.claim(name, until)?`. The helper requests immediate ownership without queuing.
-2. Create `bus.Object.new(path)?`. Use `define` for properties and `method` for typed input/output declarations. A property has one complete signature and a writable flag. `update` allows local changes to read-only properties and returns a signal to send.
-3. For each incoming call, select the object by path and apply your authorization and domain checks. Pass the call to `route`. A `.Some(response)` contains the standard result or error. `.None` selects a declared application method with a matching input signature. Implement that method and return `m.success()`, `m.failure(name)`, or `bus.Response { reply: m.answer(sig, values) }`.
-4. Send with `c.respond(m, move response, deadline)?`. This honors the no-reply flag and sends pending property notifications. A property change commits before network delivery. For custom signals, construct a `bus.Event`, call `.signal(sig, values)`, then `send`.
+2. Create `bus.Object.new(path)?`. Use `o.command(iface, "Play")?` for a no-argument command or `method` for typed input/output declarations. Use `o.property(iface, "Volume", .Double(0.5), .ReadWrite)?` for an inferred property or `define` for an explicit signature. A property has one complete signature and a writable flag. `update` allows local changes to read-only properties and returns a signal to send.
+3. For each incoming call, select the object by path and apply your authorization and domain checks. Pass the call to `route`. A `.Some(response)` contains the standard result or error. `.None` selects a declared application method with a matching input signature. Implement that method and return `m.success()`, `m.failure(name)`, `m.changed(notification)` or `o.answer(m, values)?` using the declared output type.
+4. Send with `c.respond(m, move response, deadline)?`. This honors the no-reply flag and sends pending property notifications. A property change commits before network delivery. For custom signals, construct a `bus.Event`, call `.signal(values)?`, then `send`.
 
 The application owns the object registry, access decisions, method behavior and output types. Never treat a claimed name or a match rule as authorization. See [the server example](examples/mpris.blood) and [property tests](src/object_tests.blood).
 

@@ -1,0 +1,30 @@
+namespace demo.latency
+
+priv fn measure(mut c: bus.Connection, p: bus.Proxy, label: str, until: u64)
+    needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio } fails { bus.Error, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let before = std.perf.heap_allocs()
+    for _i in 0..500 {
+        let reply = c.request(p.call("Ping", [])?, until)?
+        reply.check()?
+    }
+    let allocs = std.perf.heap_allocs() - before
+    let ns = std.sys.Clock.now() - start
+    std.sys.Stdio.write_out("$label mean ${ns / 500} ns, ${allocs} allocations over 500 calls\n")?
+}
+
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let until = std.sys.Clock.now() + 15_000_000_000
+        let c = bus.session(until)?
+        defer bus.Connection.close(move c)
+        let p = bus.Proxy { destination: "org.mpris.MediaPlayer2.blood",
+            path: "/org/mpris/MediaPlayer2", interface: "org.freedesktop.DBus.Peer" }
+        let pinned = c.pin(p, until)?
+        measure(mut c, p, "well-known", until)?
+        measure(mut c, pinned, "pinned", until)?
+        if std.perf.peak_rss_bytes() is .Some(peak) {
+            std.sys.Stdio.write_out("Peak RSS ${peak} bytes\n")?
+        }
+    }
+}

@@ -1,0 +1,17 @@
+/// Opt-in, read-only smoke test. Never activate a service or send a notification.
+namespace demo.desktop
+
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let until = std.sys.Clock.now() + 5_000_000_000
+        let c = bus.session(until)?
+        defer bus.Connection.close(move c)
+        let target = c.pin(bus.Proxy { destination: "org.freedesktop.Notifications",
+            path: "/org/freedesktop/Notifications", interface: "org.freedesktop.Notifications" }, until)?
+        let reply = c.request(target.call("GetCapabilities", [])?, until)?
+        reply.check()?
+        if reply.sig() != "as" { fail bus.Error.Type }
+        let .Array(features) = reply.body()[0] else { fail bus.Error.Type }
+        std.sys.Stdio.write_out("Notification service reported ${features.len()} capabilities\n")?
+    }
+}

@@ -1,0 +1,85 @@
+namespace bus
+
+/// Infer one type. Arrays use their first element to determine the element type.
+/// The writer checks every element against that type before sending.
+priv fn infer(mut sig: str, value: Value, depth: u64) fails { Error } {
+    if depth > 64 { fail Error.Limit(.Depth) }
+    if sig.len >= 255 { fail Error.Signature }
+    match value {
+        .Array(xs) => {
+            if xs.len() == 0 { fail Error.AmbiguousArray }
+            if xs[0] is .Byte(_) { fail Error.Type }
+            sig.push("a")
+            infer(mut sig, xs[0], depth + 1)?
+        },
+        .Record(xs) | .Entry(xs) => {
+            let entry = value is .Entry(_)
+            sig.push(if entry { "{" } else { "(" })
+            for x in xs { infer(mut sig, x, depth + 1)? }
+            sig.push(if entry { "}" } else { ")" })
+        },
+        _ => sig.push(type_string(value)),
+    }
+}
+
+priv fn type_code(v: Value) -> u8 { type_string(v).byte(0) }
+
+priv fn type_string(v: Value) -> str {
+    match v {
+        .Byte(_) => "y",
+        .Bool(_) => "b",
+        .I16(_) => "n",
+        .U16(_) => "q",
+        .I32(_) => "i",
+        .U32(_) => "u",
+        .I64(_) => "x",
+        .U64(_) => "t",
+        .Double(_) => "d",
+        .Text(_) => "s",
+        .Path(_) => "o",
+        .Sig(_) => "g",
+        .Bytes(_) => "ay",
+        .Variant { .. } => "v",
+        .Array(_) => "a",
+        .Record(_) => "(",
+        .Entry(_) => "{",
+    }
+}
+
+/// Infer a complete type, distinguishing records and dictionary entries.
+pub fn Value.signature(v: Value) -> str fails { Error } {
+    let sig = ""
+    infer(mut sig, v, 0)?
+    single(sig)?
+    move sig
+}
+
+priv fn infer_body(values: Vec<Value>) -> str fails { Error } {
+    let sig = ""
+    for v in values { infer(mut sig, v, 0)? }
+    signature(sig)?
+    move sig
+}
+
+pub fn Proxy.call(p: Proxy, move member: str, move body: Vec<Value>) -> Outgoing fails { Error } {
+    let sig = infer_body(body)?
+    p.call_typed(move member, move sig, move body)
+}
+
+pub fn Proxy.set(p: Proxy, move name: str, move value: Value) -> Outgoing fails { Error } {
+    let sig = value.signature()?
+    p.set_typed(move name, move sig, move value)
+}
+
+pub fn Event.signal(e: Event, move body: Vec<Value>) -> Outgoing fails { Error } {
+    let sig = infer_body(body)?
+    e.signal_typed(move sig, move body)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Access { Read, ReadWrite }
+
+pub fn Object.property(mut o: Object, move iface: str, move name: str, move value: Value, access: Access) fails { Error } {
+    let sig = value.signature()?
+    o.define(move iface, move name, move sig, access is .ReadWrite, move value)?
+}

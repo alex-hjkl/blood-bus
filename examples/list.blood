@@ -6,8 +6,9 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
         let c = bus.session(until)?
         defer bus.Connection.close(move c)
         let reply = c.request(bus.driver("ListNames", "", []), until)?
-        if reply.sig != "as" { fail bus.Error.Remote }
-        let .Array(names) = reply.body[0] else { fail bus.Error.Type }
+        reply.check()?
+        if reply.sig() != "as" { fail bus.Error.Remote }
+        let .Array(names) = reply.body()[0] else { fail bus.Error.Type }
         for item in names {
             if item is .Text(name) { std.sys.Stdio.write_out("$name\n")? }
         }

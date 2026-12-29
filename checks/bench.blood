@@ -1,8 +1,8 @@
-namespace bus.bench
+namespace demo.bench
 
-priv fn metadata() -> bus.Message {
+priv fn metadata() -> bus.Outgoing {
     let event = bus.Event { path: "/org/mpris/MediaPlayer2", interface: "org.freedesktop.DBus.Properties", member: "PropertiesChanged" }
-    let m = event.signal("sa{sv}as", [
+    let m = event.signal_typed("sa{sv}as", [
             .Text("org.mpris.MediaPlayer2.Player"),
             .Array([bus.property("Metadata", "a{sv}", .Array([
                 bus.property("xesam:title", "s", .Text("Night Bus")),
@@ -10,7 +10,6 @@ priv fn metadata() -> bus.Message {
                 bus.property("mpris:length", "x", .I64(180000000))
             ]))]), .Array([])
         ])
-    m.serial = 1
     move m
 }
 
@@ -18,7 +17,7 @@ pub fn bench_encode_metadata(mut b: std.perf.Bencher) -> u64 {
     let m = metadata()
     let sum: u64 = 0
     while b.step() {
-        let data = bus.encode(m) ?? []
+        let data = m.frame(1) ?? []
         assert data.len() > 0
         sum += data.len()
     }
@@ -26,11 +25,11 @@ pub fn bench_encode_metadata(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_decode_metadata(mut b: std.perf.Bencher) -> u64 {
-    let data = bus.encode(metadata()) ?? []
+    let data = metadata().frame(1) ?? []
     let sum: u64 = 0
     while b.step() {
         match (try bus.decode(data)) {
-            .Ok(m) => sum += m.body.len(),
+            .Ok(m) => sum += m.body().len(),
             .Err(_) => assert false,
         }
     }
@@ -39,10 +38,25 @@ pub fn bench_decode_metadata(mut b: std.perf.Bencher) -> u64 {
 
 pub fn bench_list_names(mut b: std.perf.Bencher) -> u64 {
     let m = bus.driver("ListNames", "", [])
-    m.serial = 1
     let sum: u64 = 0
     while b.step() {
-        let data = bus.encode(m) ?? []
+        let data = m.frame(1) ?? []
+        assert data.len() > 0
+        sum += data.len()
+    }
+    sum
+}
+
+pub fn bench_records(mut b: std.perf.Bencher) -> u64 {
+    let rows: Vec<bus.Value> = []
+    for i in 0..256u64 {
+        rows.push(.Record([.U32(i.to_u32()), .Record([.U64(i), .Bool(true)])]))
+    }
+    let p = bus.Proxy { destination: "org.test.App", path: "/", interface: "org.test.App" }
+    let m = p.call_typed("Rows", "a(u(tb))", [.Array(move rows)])
+    let sum: u64 = 0
+    while b.step() {
+        let data = m.frame(1) ?? []
         assert data.len() > 0
         sum += data.len()
     }

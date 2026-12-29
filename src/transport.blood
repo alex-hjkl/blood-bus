@@ -5,7 +5,8 @@ namespace bus
 pub linear struct Connection {
     priv fd: std.os.Fd, priv poll: std.sys.Poller,
     priv next: u32 = 1, priv broken: bool = false,
-    priv queued: Vec<Vec<u8>> = [], priv pending: u64 = 0,
+    priv queued: Vec<Message> = [], priv pending: u64 = 0, priv nodes: u64 = 0,
+    priv events: Vec<std.sys.PollEvent> = [],
     priv rx: std.bytes.Bytes, priv unique: str = ""
 }
 
@@ -28,9 +29,8 @@ priv fn wait_io(mut c: Connection, writing: bool, until: u64)
     needs { std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
     std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), std.sys.Token { raw: 1 }, interest)?
-    let events: Vec<std.sys.PollEvent> = []
     let timeout = std.num.min<u64>(remaining(until)?, 2_147_483_647_000_000)
-    let _ = std.sys.Poll.wait(mut c.poll, mut events, .Some(timeout))?
+    let _ = std.sys.Poll.wait(mut c.poll, mut c.events, .Some(timeout))?
 }
 
 priv fn write_all(mut c: Connection, b: std.bytes.Bytes, until: u64)
@@ -66,15 +66,15 @@ priv fn fill(mut c: Connection, size: u64, until: u64)
 }
 
 /// Write one message by an absolute monotonic deadline in nanoseconds.
-pub fn Connection.send(mut c: Connection, move m: Message, until: u64) -> u32
+pub fn Connection.send(mut c: Connection, move m: Outgoing, until: u64) -> u32
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     if c.broken { fail Error.Closed }
-    if c.next == 0 { fail Error.Limit }
-    m.serial = c.next
-    let bytes = encode(m)?
+    if c.next == 0 { fail Error.Limit(.Serials) }
+    let id = c.next
+    let bytes = m.frame(id)?
     write_all(mut c, std.bytes.Bytes.from_vec(move bytes), until)?
     c.next = if c.next == std.u32.MAX { 0 } else { c.next + 1 }
-    m.serial
+    id
 }
 
 /// Result of a bounded read. Progress means call again without waiting
@@ -82,9 +82,10 @@ pub fn Connection.send(mut c: Connection, move m: Message, until: u64) -> u32
 pub enum Read { Ready(Message), Progress, Pending }
 
 priv fn dequeue(mut c: Connection) -> Message fails { Error } {
-    let bytes = try { c.queued.remove(0)? } catch { std.NotFound {} => fail Error.Closed }
-    c.pending -= bytes.len()
-    decode(bytes)?
+    let msg = try { c.queued.remove(0)? } catch { std.NotFound {} => fail Error.Closed }
+    c.pending -= msg.wire_bytes
+    c.nodes -= msg.nodes
+    move msg
 }
 
 /// Deliver a queued frame or attempt at most one nonblocking socket read.
@@ -93,9 +94,7 @@ pub fn Connection.try_receive(mut c: Connection) -> Read
     needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if c.broken { fail Error.Closed }
     if c.queued.len() > 0 { return .Ready(dequeue(mut c)?) }
-    let result = read_step(mut c)?
-    if result is .Ready(_) { c.rx.clear() }
-    move result
+    read_step(mut c)?
 }
 
 /// Read one message. A timeout preserves a partially received frame.
@@ -103,12 +102,10 @@ pub fn Connection.receive(mut c: Connection, until: u64) -> Message
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     if c.broken { fail Error.Closed }
     if c.queued.len() > 0 { return dequeue(mut c)? }
-    let m = read_frame(mut c, until)?
-    c.rx.clear()
-    move m
+    read_frame(mut c, until)?
 }
 
-// Leave complete bytes in rx until the caller has chosen whether to queue them.
+// Decoded values own their data, so the receive buffer can be reused immediately.
 priv fn read_step(mut c: Connection) -> Read needs { std.sys.Net } fails { Error, std.sys.IoError } {
     c.broken = true
     let size = if c.rx.len() < 16 { 16u64 } else { frame_size(c.rx)? }
@@ -130,8 +127,8 @@ priv fn read_step(mut c: Connection) -> Read needs { std.sys.Net } fails { Error
     }
     let m = decode(c.rx)?
     c.broken = false
+    c.rx.clear()
     if m.kind is .Unknown(_) {
-        c.rx.clear()
         return .Progress
     }
     .Ready(move m)
@@ -165,31 +162,46 @@ priv fn discard_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
 }
 
 
+/// Resolve once for a burst of calls to the same owner. No activation or
+/// automatic rebinding. Re-pin after the service changes owner.
+pub fn Connection.pin(mut c: Connection, p: Proxy, until: u64) -> Proxy
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if !valid_bus_name(p.destination) { fail Error.Name }
+    if p.destination.starts_with(":") || p.destination == "org.freedesktop.DBus" { return p.clone() }
+    let owner = lookup(mut c, p.destination, until)?
+    Proxy { destination: owner_id(owner)?, path: p.path.clone(), interface: p.interface.clone() }
+}
+
+priv fn owner_id(owner: Message) -> str fails { Error } {
+    owner.check()?
+    if owner.sig != "s" { fail Error.Remote }
+    let .Text(id) = owner.body[0] else { fail Error.Remote }
+    if !id.starts_with(":") || !valid_bus_name(id) { fail Error.Remote }
+    id.clone()
+}
+
 /// Send a call and wait for its return or error. Preserve unrelated frames
 /// in arrival order, bounded by 64 frames and MAX_FRAME bytes.
-pub fn Connection.request(mut c: Connection, move m: Message, until: u64) -> Message
+pub fn Connection.request(mut c: Connection, move m: Outgoing, until: u64) -> Message
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
-    if m.kind != Kind.Call || (m.flags & 1) != 0 { fail Error.Type }
-    if !valid_bus_name(m.destination) { fail Error.Name }
-    if m.destination != "org.freedesktop.DBus" && !m.destination.starts_with(":") {
+    if m.msg.kind != Kind.Call || (m.msg.flags & 1) != 0 { fail Error.Type }
+    if !valid_bus_name(m.msg.destination) { fail Error.Name }
+    if m.msg.destination != "org.freedesktop.DBus" && !m.msg.destination.starts_with(":") {
         // Pin both the destination and the expected sender. An ownership
         // change must not redirect a call after the lookup.
-        let owner = lookup(mut c, m.destination, until)?
+        let owner = lookup(mut c, m.msg.destination, until)?
         if owner.kind == Kind.Fault {
-            if owner.error != "org.freedesktop.DBus.Error.NameHasNoOwner" || (m.flags & 2) != 0 {
+            if owner.error != "org.freedesktop.DBus.Error.NameHasNoOwner" || (m.msg.flags & 2) != 0 {
                 return move owner
             }
-            let start = driver("StartServiceByName", "su", [.Text(m.destination.clone()), .U32(0)])
+            let start = driver("StartServiceByName", "su", [.Text(m.msg.destination.clone()), .U32(0)])
             let started = exchange(mut c, move start, until)?
             if started.kind == Kind.Fault { return move started }
             if started.sig != "u" || !(started.body[0] is .U32(1) | .U32(2)) { fail Error.Remote }
-            owner = lookup(mut c, m.destination, until)?
+            owner = lookup(mut c, m.msg.destination, until)?
             if owner.kind == Kind.Fault { return move owner }
         }
-        if owner.sig != "s" { fail Error.Remote }
-        let .Text(id) = owner.body[0] else { fail Error.Remote }
-        if !id.starts_with(":") || !valid_bus_name(id) { fail Error.Remote }
-        m.destination = id.clone()
+        m.msg.destination = owner_id(owner)?
     }
     exchange(mut c, move m, until)?
 }
@@ -199,24 +211,27 @@ priv fn lookup(mut c: Connection, name: str, until: u64) -> Message
     exchange(mut c, driver("GetNameOwner", "s", [.Text(name.clone())]), until)?
 }
 
-priv fn exchange(mut c: Connection, move m: Message, until: u64) -> Message
+priv fn exchange(mut c: Connection, move m: Outgoing, until: u64) -> Message
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
-    let expected = m.destination.clone()
+    let expected = m.msg.destination.clone()
     let id = c.send(move m, until)?
     loop {
         let reply = read_frame(mut c, until)?
         let driver_reply = reply.sender == "org.freedesktop.DBus"
         let sender_ok = reply.sender == expected || (driver_reply && reply.kind == Kind.Fault)
         if reply.kind is .Return | .Fault && reply.reply == id && sender_ok {
-            c.rx.clear()
             return move reply
         }
-        if c.queued.len() >= 64 || c.pending + c.rx.len() > MAX_FRAME {
-            c.broken = true
-            fail Error.Limit
-        }
-        c.pending += c.rx.len()
-        c.queued.push(c.rx.view_of().to_vec())
-        c.rx.clear()
+        enqueue(mut c, move reply)?
     }
+}
+
+priv fn enqueue(mut c: Connection, move message: Message) fails { Error } {
+    if c.queued.len() >= 64 || c.pending + message.wire_bytes > MAX_FRAME || c.nodes + message.nodes > MAX_VALUES {
+        c.broken = true
+        fail Error.Limit(.Queue)
+    }
+    c.pending += message.wire_bytes
+    c.nodes += message.nodes
+    c.queued.push(move message)
 }

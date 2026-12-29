@@ -11,14 +11,15 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
             path: "/org/freedesktop/Notifications",
             interface: "org.freedesktop.Notifications"
         }
-        let request = proxy.call("Notify", "susssasa{sv}i", [
+        let request = proxy.call_typed("Notify", "susssasa{sv}i", [
             .Text("blood-bus"), .U32(0), .Text(""), .Text("Night Bus"),
             .Text("Now playing"), .Array([]),
             .Array([bus.property("urgency", "y", .Byte(1))]), .I32(-1)
         ])
         let result = c.request(move request, until)?
-        if result.kind != bus.Kind.Return || result.sig != "u" { fail bus.Error.Remote }
-        let .U32(id) = result.body[0] else { fail bus.Error.Type }
+        result.check()?
+        if result.sig() != "u" { fail bus.Error.Remote }
+        let .U32(id) = result.body()[0] else { fail bus.Error.Type }
         std.sys.Stdio.write_out("$id\n")?
     }
 }

@@ -5,6 +5,7 @@ if [[ ${1:-} != isolated ]]; then
 fi
 
 bin/list | grep -Fx org.freedesktop.DBus
+/usr/bin/python3 scripts/differential.py
 /usr/bin/python3 scripts/backlog.py
 name=org.mpris.MediaPlayer2.blood
 path=/org/mpris/MediaPlayer2
@@ -38,6 +39,7 @@ gdbus introspect --session -d "$name" -o "$path" > "$tmp/xml"
 grep -q "readwrite d Volume" "$tmp/xml"
 busctl --user call "$name" "$path" "$props" GetAll s org.freedesktop.DBus.Peer | grep -Fx "a{sv} 0"
 busctl --user call "$name" "$path" "$props" Get ss "" Volume | grep -Fx "v d 0.5"
+bin/latency
 player() { playerctl -p blood "$@"; }
 [[ $(player status) == Stopped ]]
 [[ $(player metadata xesam:title) == 'Night Bus' ]]

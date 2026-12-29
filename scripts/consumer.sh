@@ -22,4 +22,13 @@ MANIFEST
 cd "$work/app"
 export BLOOD_PKG_ALLOW_LOCAL=1 BLOOD_PKG_CACHE="$work/cache"
 blood pkg lock
+blood --frozen check
 blood --frozen build app.main -o client
+
+# Check the public boundary from a different package.
+sed -i '/result.check()/i\        result.serial = 9' main.blood
+if blood --frozen check >diagnostic 2>&1; then
+    echo "consumer was able to mutate a received serial" >&2
+    exit 1
+fi
+grep -q "rejected sealed_field_write: serial" diagnostic || { cat diagnostic; exit 1; }

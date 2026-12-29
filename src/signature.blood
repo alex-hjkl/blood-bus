@@ -1,9 +1,17 @@
 namespace bus
 
 @derive(Copy, Eq, Show)
+pub enum AuthStage { Line, Challenge, Identity, Guid, Hello }
+
+@derive(Copy, Eq, Show)
+pub enum Resource { Frame, Nodes, Depth, Queue, Properties, Serials }
+
+@derive(Eq, Show)
 pub enum Error {
-    Signature, Name, Type, Truncated, Padding, Text, Limit, Header,
-    Unsupported, Address, Auth, Closed, Timeout, Remote
+    AmbiguousArray, Signature, Name, Type, Truncated(u64), Padding(u64), Text, Limit(Resource), Header,
+    InvalidText(u64), InvalidBoolean(u64), HeaderField { at: u64, code: u8 },
+    Mismatch { at: u64, expected: u8, actual: u8 },
+    Unsupported, Address, Auth(AuthStage), Closed, Timeout, Remote, Fault { name: str, reason: str }
 }
 
 priv fn basic(c: u8) -> bool {
@@ -15,36 +23,46 @@ priv fn basic(c: u8) -> bool {
 
 /// Return the position after one complete type. Dictionary entries are legal
 /// only as the immediate element type of an array.
-priv fn end_type(s: str, i: u64, arrays: u64, records: u64, entry: bool) -> u64 fails { Error } {
+priv fn end_type(s: str, i: u64, arrays: u64, records: u64, entry: bool, mut ends: [u8]) -> u64 fails { Error } {
     if i >= s.len || arrays > 32 || records > 32 { fail Error.Signature }
     let c = s.byte(i)
     let p = i + 1
-    if basic(c) || c == 'v' { return p }
-    if c == 'a' { return end_type(s, p, arrays + 1, records, true)? }
+    if basic(c) || c == 'v' { ends[i] = p.to_u8(); return p }
+    if c == 'a' {
+        let end = end_type(s, p, arrays + 1, records, true, mut ends)?
+        ends[i] = end.to_u8()
+        return end
+    }
     if c == '{' && entry && p < s.len && basic(s.byte(p)) {
-        p = end_type(s, p + 1, arrays, records + 1, false)?
-        if p < s.len && s.byte(p) == '}' { return p + 1 }
+        ends[p] = (p + 1).to_u8()
+        p = end_type(s, p + 1, arrays, records + 1, false, mut ends)?
+        if p < s.len && s.byte(p) == '}' { ends[i] = (p + 1).to_u8(); return p + 1 }
     }
     if c == '(' {
-        p = end_type(s, p, arrays, records + 1, false)?
+        p = end_type(s, p, arrays, records + 1, false, mut ends)?
         while p < s.len {
-            if s.byte(p) == ')' { return p + 1 }
-            p = end_type(s, p, arrays, records + 1, false)?
+            if s.byte(p) == ')' { ends[i] = (p + 1).to_u8(); return p + 1 }
+            p = end_type(s, p, arrays, records + 1, false, mut ends)?
         }
     }
     fail Error.Signature
 }
 
-/// Validate a complete D-Bus signature, including the empty signature.
-pub fn signature(s: str) fails { Error } {
-    if s.len > 255 { fail Error.Signature }
-    let p: u64 = 0
-    while p < s.len { p = end_type(s, p, 0, 0, false)? }
+// Every complete type ends at a byte offset <= 255. Reuse these offsets
+// across array elements without allocating a syntax tree.
+priv fn layout(s: str, one: bool) -> [u8; 255] fails { Error } {
+    if s.len > 255 || (one && s.len == 0) { fail Error.Signature }
+    let ends: [u8; 255] = [0; 255]
+    let i: u64 = 0
+    while i < s.len {
+        i = end_type(s, i, 0, 0, false, mut ends)?
+        if one && i != s.len { fail Error.Signature }
+    }
+    ends
 }
 
-priv fn single(s: str) fails { Error } {
-    if s.len > 255 || end_type(s, 0, 0, 0, false)? != s.len { fail Error.Signature }
-}
+pub fn signature(s: str) fails { Error } { let _ = layout(s, false)? }
+priv fn single(s: str) fails { Error } { let _ = layout(s, true)? }
 
 priv fn alignment(c: u8) -> u64 {
     match c {

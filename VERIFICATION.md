@@ -5,12 +5,12 @@ Run on 2026-12-29 on Ubuntu 26.04, Linux x86-64, Blood 0.0.26 (#9278c48e), Clang
 | Check | Observed result |
 | --- | --- |
 | Compiler and lint | Passed, zero lint findings |
-| Debug and optimized | 37/37 in each mode with verdict caching disabled |
-| Guard pages, both directions | 37/37 in each mode |
-| AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer | 37/37 in each mode |
-| Blood VM fuzz | 5,000 cases each for mutated/arbitrary frames, generated container shapes and numerical bit patterns |
+| Debug and optimized | 44/44 in each mode with verdict caching disabled |
+| Guard pages, both directions | 44/44 in each mode |
+| AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer | 44/44 in each mode |
+| Blood VM fuzz | 5,000 cases each for mutated/arbitrary frames, generated container shapes, malformed nested array lengths and numerical bit patterns |
 | Isolated bus | All five programs passed in both dev and optimized builds |
-| Locked Git dependency | Built the README client against a separate local Git snapshot with a fresh package cache |
+| Locked Git dependency | Checked and built the README client against a local Git snapshot with a fresh package cache. A negative compilation test rejected a write to a received serial |
 
 The sanitizer results describe Blood's test modes. Blood documents UBSan coverage for C/Objective-C, with Blood's own arithmetic and bounds checks separate. The library has no custom C code. The single-owner tests provide little evidence about threaded hosts. Fuzzing is bounded sampling, not an exhaustive safety proof.
 
@@ -18,7 +18,9 @@ The tests cover every prefix of a nested frame, invalid UTF-8, nested lengths an
 
 The review regression tests cover terminal arrays at depth 65, property lookup across interfaces, reply destinations, owner pinning and activation using simulated driver responses. A saturated Unix listener produced an I/O failure within the two-second test deadline.
 
-The acceptance script used a fresh daemon. It exercised discovery, metadata, playback controls, volume reads and writes, invalid and read-only writes, property signals, introspection and graceful exit. The independent participants included playerctl, gdbus, busctl, dbus-send and two dbus-python fixtures. No live system bus or graphical desktop was tested.
+The acceptance script used a fresh daemon. It exercised discovery, metadata, playback controls, volume reads and writes, invalid and read-only writes, property signals, introspection and graceful exit. The independent participants included playerctl, gdbus, busctl, dbus-send and two dbus-python fixtures. A separate read-only test on the live desktop queried an existing notification service and received six capabilities. It did not display notifications or test tray rendering. The live system bus was not tested.
+
+The GLib differential check generated 256 messages across both byte orders. The standalone Blood codec decoded and re-encoded them, then GLib compared each body and checked its serial and member. Tests also exercised 2,048 signals interleaved with 64 calls, queue budget recovery, rejection of excessive expanded nodes and a stalled writer.
 
 ## Benchmarks
 
@@ -26,8 +28,13 @@ Blood's optimized harness, 20 samples, 25 ms minimum, one local run. These measu
 
 | Operation | Median ns/iteration | p95 ns/iteration |
 | --- | ---: | ---: |
-| Decode a nested MPRIS metadata change | 786.4 | 795.3 |
-| Encode the metadata change | 470.6 | 477.6 |
-| Encode ListNames | 177.4 | 181.0 |
+| Decode a nested MPRIS metadata change | 817.0 | 824.0 |
+| Encode the metadata change | 462.4 | 472.6 |
+| Encode ListNames | 174.8 | 178.9 |
+| Encode 256 nested records | 7,594.3 | 7,636.1 |
 
-Reproduce with `BLOOD_NO_VERDICT_CACHE=1 make verify` and `scripts/examples.sh --dev && scripts/interop.sh`. The CI workflow targets Ubuntu 24.04 with Clang 18. It has not been run on GitHub Actions. See [protocol limits](PROTOCOL.md) for deployment considerations.
+Before indexing type boundaries, a separate 10-sample run measured 16,172 ns for the same record array. Small-message results varied. For example, metadata decoding measured 781 ns in that earlier run.
+
+The optimized latency probe made 500 synchronous Peer.Ping calls per mode against the example under an isolated daemon. A well-known destination averaged 68,340 ns per call and 4,500 total client allocations. A proxy pinned once before timing averaged 39,738 ns and 1,500 allocations. Peak client RSS across both modes was 2,273,280 bytes. These figures include scheduling and process overhead. They are local observations, not performance guarantees.
+
+Reproduce with `BLOOD_NO_VERDICT_CACHE=1 make verify` and `scripts/examples.sh --dev && scripts/interop.sh`. The CI workflow targets Ubuntu 24.04 on x86-64 and ARM64 with Clang 18. Only x86-64 ran locally. It has not been run on GitHub Actions. See [protocol limits](PROTOCOL.md) for deployment considerations.

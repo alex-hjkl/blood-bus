@@ -1,4 +1,4 @@
-.PHONY: consumer check test safety fuzz examples interop bench verify
+.PHONY: desktop consumer check test safety fuzz examples interop bench verify
 check:
 	blood check
 	blood lint
@@ -21,11 +21,14 @@ fuzz:
 examples:
 	scripts/examples.sh --release
 
+desktop: examples
+	bin/desktop
+
 interop: examples
 	scripts/interop.sh
 
 bench:
-	blood bench --samples 20 --min-ms 25
+	scripts/examples.sh --bench --samples 20 --min-ms 25
 
 consumer:
 	scripts/consumer.sh

@@ -11,18 +11,20 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
             destination: "org.mpris.MediaPlayer2.blood",
             path: "/org/mpris/MediaPlayer2", interface: "org.mpris.MediaPlayer2.Player"
         }
+        let target = c.pin(p, until)?
         let rule = "type='signal',sender='org.mpris.MediaPlayer2.blood',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'"
         c.set_match(rule.clone(), true, until)?
-        let result = c.request(p.set("Volume", "d", .Double(0.375)), until)?
-        if result.kind != bus.Kind.Return { fail bus.Error.Remote }
+        let result = c.request(target.set("Volume", .Double(0.375))?, until)?
+        result.check()?
         loop {
             let m = c.receive(until)?
-            if m.kind == bus.Kind.Signal && m.interface == bus.PROPERTIES && m.member == "PropertiesChanged" && m.sig == "sa{sv}as" { break }
+            if m.kind() == bus.Kind.Signal && m.sender() == target.destination && m.interface() == bus.PROPERTIES && m.member() == "PropertiesChanged" && m.sig() == "sa{sv}as" { break }
         }
         c.set_match(move rule, false, until)?
-        let reply = c.request(p.get("Volume"), until)?
-        if reply.kind != bus.Kind.Return || reply.sig != "v" { fail bus.Error.Remote }
-        let .Variant { inner, .. } = reply.body[0] else { fail bus.Error.Type }
+        let reply = c.request(target.get("Volume"), until)?
+        reply.check()?
+        if reply.sig() != "v" { fail bus.Error.Remote }
+        let .Variant { inner, .. } = reply.body()[0] else { fail bus.Error.Type }
         let .Double(volume) = inner.view() else { fail bus.Error.Type }
         std.sys.Stdio.write_out("$volume\n")?
     }

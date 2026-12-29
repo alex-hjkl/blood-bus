@@ -6,52 +6,84 @@ pub enum Kind { Call, Return, Fault, Signal, Unknown(u8) }
 /// Empty strings and zero reply serial denote absent headers. A connection
 /// assigns the outgoing serial. Received messages own all their contents.
 pub struct Message {
-    kind: Kind, flags: u8 = 0, serial: u32 = 0, reply: u32 = 0,
-    path: str = "", interface: str = "", member: str = "", error: str = "",
-    destination: str = "", sender: str = "", sig: str = "", body: Vec<Value> = []
+    priv nodes: u64 = 0, priv wire_bytes: u64 = 0,
+    priv kind: Kind, priv flags: u8 = 0, priv serial: u32 = 0, priv reply: u32 = 0,
+    priv path: str = "", priv interface: str = "", priv member: str = "", priv error: str = "",
+    priv destination: str = "", priv sender: str = "", priv sig: str = "", priv body: Vec<Value> = []
+}
+
+pub fn Message.kind(m: Message) -> Kind { m.kind }
+pub fn Message.flags(m: Message) -> u8 { m.flags }
+pub fn Message.serial(m: Message) -> u32 { m.serial }
+pub fn Message.reply(m: Message) -> u32 { m.reply }
+pub fn Message.path(m: Message) -> view str { m.path }
+pub fn Message.interface(m: Message) -> view str { m.interface }
+pub fn Message.member(m: Message) -> view str { m.member }
+pub fn Message.error(m: Message) -> view str { m.error }
+pub fn Message.destination(m: Message) -> view str { m.destination }
+pub fn Message.sender(m: Message) -> view str { m.sender }
+pub fn Message.sig(m: Message) -> view str { m.sig }
+pub fn Message.body(m: Message) -> [Value] { m.body.view_of() }
+
+/// An unsent message. Only builders can supply headers and the connection
+/// assigns the serial. For external transports use frame with your serial.
+pub struct Outgoing { priv msg: Message }
+
+pub fn Outgoing.frame(out: Outgoing, serial: u32) -> Vec<u8> fails { Error } {
+    encode_serial(out.msg, serial)?
+}
+
+pub fn Outgoing.with_flags(move out: Outgoing, flags: u8) -> Outgoing {
+    out.msg.flags = flags
+    move out
+}
+
+pub fn Outgoing.to(move out: Outgoing, move destination: str) -> Outgoing fails { Error } {
+    if out.msg.kind != Kind.Signal || !valid_bus_name(destination) { fail Error.Name }
+    out.msg.destination = move destination
+    move out
 }
 
 /// Reusable remote object and interface. Names are checked on encoding.
 pub struct Proxy { destination: str, path: str, interface: str }
 
-pub fn Proxy.call(p: Proxy, move member: str, move sig: str, move body: Vec<Value>) -> Message {
-    Message { kind: .Call, destination: p.destination.clone(), path: p.path.clone(),
-        interface: p.interface.clone(), member, sig, body }
+pub fn Proxy.call_typed(p: Proxy, move member: str, move sig: str, move body: Vec<Value>) -> Outgoing {
+    Outgoing { msg: Message { kind: .Call, destination: p.destination.clone(), path: p.path.clone(),
+        interface: p.interface.clone(), member, sig, body } }
 }
 
 priv fn properties(p: Proxy) -> Proxy {
     Proxy { destination: p.destination.clone(), path: p.path.clone(), interface: PROPERTIES.clone() }
 }
 
-pub fn Proxy.get(p: Proxy, move name: str) -> Message {
-    properties(p).call("Get", "ss", [.Text(p.interface.clone()), .Text(move name)])
+pub fn Proxy.get(p: Proxy, move name: str) -> Outgoing {
+    properties(p).call_typed("Get", "ss", [.Text(p.interface.clone()), .Text(move name)])
 }
 
-pub fn Proxy.get_all(p: Proxy) -> Message {
-    properties(p).call("GetAll", "s", [.Text(p.interface.clone())])
+pub fn Proxy.get_all(p: Proxy) -> Outgoing {
+    properties(p).call_typed("GetAll", "s", [.Text(p.interface.clone())])
 }
 
-pub fn Proxy.set(p: Proxy, move name: str, move sig: str, move value: Value) -> Message {
-    properties(p).call("Set", "ssv", [.Text(p.interface.clone()), .Text(move name), variant(move sig, move value)])
+pub fn Proxy.set_typed(p: Proxy, move name: str, move sig: str, move value: Value) -> Outgoing {
+    properties(p).call_typed("Set", "ssv", [.Text(p.interface.clone()), .Text(move name), variant(move sig, move value)])
 }
 
 /// Broadcast by default. Set destination for a unicast signal.
 pub struct Event { path: str, interface: str, member: str }
 
-pub fn Event.signal(e: Event, move sig: str, move body: Vec<Value>) -> Message {
-    Message { kind: .Signal, path: e.path.clone(), interface: e.interface.clone(), member: e.member.clone(), sig, body }
+pub fn Event.signal_typed(e: Event, move sig: str, move body: Vec<Value>) -> Outgoing {
+    Outgoing { msg: Message { kind: .Signal, path: e.path.clone(), interface: e.interface.clone(), member: e.member.clone(), sig, body } }
 }
 
-pub fn Message.answer(m: Message, move sig: str, move body: Vec<Value>) -> Message {
-    Message { kind: .Return, reply: m.serial, destination: m.sender.clone(), sig, body }
+pub fn Message.answer(m: Message, move sig: str, move body: Vec<Value>) -> Outgoing {
+    Outgoing { msg: Message { kind: .Return, reply: m.serial, destination: m.sender.clone(), sig, body } }
 }
 
-pub fn Message.reject(m: Message, move error: str, move reason: str) -> Message {
-    Message { kind: .Fault, reply: m.serial, destination: m.sender.clone(), error, sig: "s", body: [.Text(move reason)] }
+pub fn Message.reject(m: Message, move error: str, move reason: str) -> Outgoing {
+    Outgoing { msg: Message { kind: .Fault, reply: m.serial, destination: m.sender.clone(), error, sig: "s", body: [.Text(move reason)] } }
 }
 
 priv fn validate(m: Message) fails { Error } {
-    if m.serial == 0 { fail Error.Header }
     if m.kind is .Call | .Signal {
         if m.path == "" || m.member == "" { fail Error.Header }
         if m.path == "/org/freedesktop/DBus/Local" || m.interface == "org.freedesktop.DBus.Local" { fail Error.Header }
@@ -65,7 +97,6 @@ priv fn validate(m: Message) fails { Error } {
     if m.error != "" && !valid_interface(m.error) { fail Error.Name }
     if m.sender != "" && !valid_bus_name(m.sender) { fail Error.Name }
     if m.destination != "" && !valid_bus_name(m.destination) { fail Error.Name }
-    signature(m.sig)?
 }
 
 priv fn field(mut out: Vec<u8>, code: u8, c: u8, s: str) fails { Error } {
@@ -77,11 +108,17 @@ priv fn field(mut out: Vec<u8>, code: u8, c: u8, s: str) fails { Error } {
 
 /// Encode one complete little-endian frame. Requires a nonzero serial.
 pub fn encode(m: Message) -> Vec<u8> fails { Error } {
+    encode_serial(m, m.serial)?
+}
+
+priv fn encode_serial(m: Message, serial: u32) -> Vec<u8> fails { Error } {
+    if serial == 0 { fail Error.Header }
     validate(m)?
+    let ends = layout(m.sig, false)?
     let tag: u8 = match m.kind { .Call => 1, .Return => 2, .Fault => 3, .Signal => 4, .Unknown(_) => fail Error.Unsupported }
     let out: Vec<u8> = ['l', tag, m.flags, 1]
     out.push_u32_le(0)
-    out.push_u32_le(m.serial)
+    out.push_u32_le(serial)
     out.push_u32_le(0)
     field(mut out, 1, 'o', m.path)?
     field(mut out, 2, 's', m.interface)?
@@ -99,8 +136,8 @@ pub fn encode(m: Message) -> Vec<u8> fails { Error } {
     pad(mut out, 8)
     let start = out.len()
     let left = MAX_VALUES
-    put_fields(mut out, m.sig, 0, m.sig.len, m.body, 0, mut left)?
-    if out.len() > MAX_FRAME { fail Error.Limit }
+    put_fields(mut out, m.sig, 0, m.sig.len, m.body, 0, ends, mut left)?
+    if out.len() > MAX_FRAME { fail Error.Limit(.Frame) }
     out.put_u32_le(4, (out.len() - start).to_u32())
     move out
 }
@@ -109,7 +146,7 @@ pub fn encode(m: Message) -> Vec<u8> fails { Error } {
 priv struct Sizes { header: u64, total: u64, serial: u32 }
 
 priv fn sizes(d: [u8]) -> Sizes fails { Error } {
-    if d.len < 16 { fail Error.Truncated }
+    if d.len < 16 { fail Error.Truncated(d.len) }
     if (d[0] != 'l' && d[0] != 'B') || d[3] != 1 || d[1] == 0 { fail Error.Header }
     let r = Cursor { pos: 4, end: 16, big: d[0] == 'B' }
     let body = number(d, mut r, 4)?
@@ -117,7 +154,7 @@ priv fn sizes(d: [u8]) -> Sizes fails { Error } {
     if serial == 0 { fail Error.Header }
     let header = 16 + number(d, mut r, 4)?
     let total = ((header + 7) / 8) * 8 + body
-    if total > MAX_FRAME { fail Error.Limit }
+    if total > MAX_FRAME { fail Error.Limit(.Frame) }
     Sizes { header, total, serial }
 }
 
@@ -128,22 +165,23 @@ priv fn headers(d: [u8], mut r: Cursor, mut m: Message) fails { Error } {
     let seen: [bool; 256] = [false; 256]
     while r.pos < r.end {
         align(d, mut r, 8)?
+        let at = r.pos
         let code = d[take(mut r, 1)?]
-        if code == 0 || seen[code.to_u64()] { fail Error.Header }
+        if code == 0 || seen[code.to_u64()] { fail Error.HeaderField { at, code } }
         seen[code.to_u64()] = true
         let sig = get_text(d, mut r, 'g')?
-        single(sig)?
         if code > 9 {
-            let _ = get(d, mut r, sig, 0, 3)?
+            let ends = layout(sig, true)?
+            let _ = get(d, mut r, sig, 0, 3, ends)?
             continue
         }
         let expected = match code { 1 => "o", 5 | 9 => "u", 8 => "g", _ => "s" }
-        if sig != expected { fail Error.Header }
+        if sig != expected { fail Error.HeaderField { at, code } }
         if code == 5 || code == 9 {
             let x = number(d, mut r, 4)?.to_u32()
             if code == 9 && x != 0 { fail Error.Unsupported }
             if code == 5 {
-                if x == 0 { fail Error.Header }
+                if x == 0 { fail Error.HeaderField { at, code } }
                 m.reply = x
             }
         } else {
@@ -165,16 +203,30 @@ priv fn headers(d: [u8], mut r: Cursor, mut m: Message) fails { Error } {
 /// Decode exactly one frame in either byte order, rejecting any suffix.
 pub fn decode(d: [u8]) -> Message fails { Error } {
     let size = sizes(d)?
-    if size.total > d.len { fail Error.Truncated }
+    if size.total > d.len { fail Error.Truncated(d.len) }
     if size.total != d.len { fail Error.Header }
     let kind: Kind = match d[1] { 1 => .Call, 2 => .Return, 3 => .Fault, 4 => .Signal, tag => .Unknown(tag) }
     let m = Message { kind, flags: d[2], serial: size.serial }
     let r = Cursor { pos: 16, end: size.header, big: d[0] == 'B' }
     headers(d, mut r, mut m)?
     validate(m)?
+    let ends = layout(m.sig, false)?
     r.end = d.len
     align(d, mut r, 8)?
-    m.body = get_fields(d, mut r, m.sig, 0, m.sig.len, 0)?
+    m.body = get_fields(d, mut r, m.sig, 0, m.sig.len, 0, ends)?
     if r.pos != r.end { fail Error.Type }
+    m.nodes = MAX_VALUES - r.left
+    m.wire_bytes = d.len
     move m
+}
+
+/// Preserve the protocol error name and optional first string argument.
+pub fn Message.check(m: Message) fails { Error } {
+    if m.kind == Kind.Fault {
+        if m.body.len() > 0 && m.body[0] is .Text(reason) {
+            fail Error.Fault { name: m.error.clone(), reason: reason.clone() }
+        }
+        fail Error.Fault { name: m.error.clone(), reason: "" }
+    }
+    if m.kind != Kind.Return { fail Error.Type }
 }

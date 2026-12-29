@@ -26,18 +26,18 @@ pub fn Object.new(move path: str) -> Object fails { Error } {
 priv struct Cost { bytes: u64, nodes: u64 }
 
 priv fn measure(name: str, sig: str, v: Value) -> Cost fails { Error } {
-    single(sig)?
+    let ends = layout(sig, true)?
     let bytes: Vec<u8> = []
     let left = MAX_VALUES
     // PropertiesChanged nests the value in array, dict entry and variant.
-    put(mut bytes, sig, 0, v, 3, mut left)?
+    put(mut bytes, sig, 0, v, 3, ends, mut left)?
     Cost { bytes: bytes.len() + name.len + sig.len + 32, nodes: MAX_VALUES - left + 3 }
 }
 
 priv fn budget(path: str, used: Cost, old: Cost, new: Cost) -> Cost fails { Error } {
     let bytes = used.bytes - old.bytes + new.bytes
     let nodes = used.nodes - old.nodes + new.nodes
-    if bytes + path.len + 2048 > MAX_FRAME || nodes + 3 > MAX_VALUES { fail Error.Limit }
+    if bytes + path.len + 2048 > MAX_FRAME || nodes + 3 > MAX_VALUES { fail Error.Limit(.Properties) }
     Cost { bytes, nodes }
 }
 
@@ -60,7 +60,7 @@ pub fn Object.read(obj: Object, iface: str, name: str) -> view Value from { obj 
 
 /// Update a local property (including externally read-only properties).
 /// Return the notification to send after applying the change.
-pub fn Object.update(mut obj: Object, iface: str, name: str, move value: Value) -> Message fails { Error } {
+pub fn Object.update(mut obj: Object, iface: str, name: str, move value: Value) -> Outgoing fails { Error } {
     for p in mut obj.props {
         if p.iface == iface && p.name == name {
             let cost = measure(name, p.sig, value)?
@@ -69,7 +69,7 @@ pub fn Object.update(mut obj: Object, iface: str, name: str, move value: Value) 
             let entry = property(name.clone(), p.sig.clone(), value.clone())
             p.value = move value
             let event = Event { path: obj.path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged" }
-            return event.signal("sa{sv}as",
+            return event.signal_typed("sa{sv}as",
                 [.Text(iface.clone()), .Array([move entry]), .Array([])])
         }
     }
@@ -78,7 +78,7 @@ pub fn Object.update(mut obj: Object, iface: str, name: str, move value: Value) 
 
 /// Reply and optional PropertiesChanged signal. Use Connection.respond to
 /// honor NO_REPLY_EXPECTED while still sending the signal.
-pub struct Response { reply: Message, changed: Option<Message> = .None }
+pub struct Response { reply: Outgoing, changed: Option<Outgoing> = .None }
 
 pub fn Message.failure(m: Message, name: str) -> Response {
     Response { reply: m.reject(name.clone(), name.clone()) }
@@ -135,8 +135,8 @@ priv fn handle_properties(mut obj: Object, m: Message) -> Response fails { Error
         if inner.is_empty() || inner_sig != p.sig { return m.failure(INVALID) }
         let target = p.iface.clone()
         let changed = try { obj.update(target, key, inner.get())? } catch {
-            Error.Limit => return m.failure("org.freedesktop.DBus.Error.LimitsExceeded"),
-            Error.Type | Error.Signature | Error.Name | Error.Text => return m.failure(INVALID),
+            Error.Limit(_) => return m.failure("org.freedesktop.DBus.Error.LimitsExceeded"),
+            Error.Type | Error.Mismatch { .. } | Error.Signature | Error.Name | Error.Text => return m.failure(INVALID),
             _ => ?,
         }
         return Response { reply: m.answer("", []), changed: .Some(move changed) }
@@ -148,9 +148,14 @@ priv fn handle_properties(mut obj: Object, m: Message) -> Response fails { Error
 
 pub fn Connection.respond(mut c: Connection, m: Message, move response: Response, until: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
-    if m.kind != Kind.Call || response.reply.reply != m.serial { fail Error.Type }
-    if !(response.reply.kind is .Return | .Fault) || response.reply.destination != m.sender { fail Error.Type }
-    if response.changed is .Some(event) && event.kind != Kind.Signal { fail Error.Type }
+    if m.kind != Kind.Call || response.reply.msg.reply != m.serial { fail Error.Type }
+    if !(response.reply.msg.kind is .Return | .Fault) || response.reply.msg.destination != m.sender { fail Error.Type }
+    if response.changed is .Some(event) && event.msg.kind != Kind.Signal { fail Error.Type }
     if (m.flags & 1) == 0 { let _ = c.send(move response.reply, until)? }
     if move response.changed is .Some(change) { let _ = c.send(move change, until)? }
+}
+
+/// Acknowledge a call and deliver a property change even for no-reply calls.
+pub fn Message.changed(m: Message, move notification: Outgoing) -> Response {
+    Response { reply: m.answer("", []), changed: .Some(move notification) }
 }

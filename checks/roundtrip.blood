@@ -1,0 +1,17 @@
+namespace demo.roundtrip
+
+/// Transcode concatenated binary fixtures to little endian.
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(bus.MAX_FRAME)?
+        let data = input.view_of()
+        let pos: u64 = 0
+        while pos < data.len {
+            let n = bus.frame_size(data[pos..])?
+            if n > data.len - pos { fail bus.Error.Truncated(data.len) }
+            let m = bus.decode(data[pos..pos+n])?
+            std.sys.Stdio.write_out(bus.encode(m)?)?
+            pos += n
+        }
+    }
+}

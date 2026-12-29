@@ -5,18 +5,18 @@ test "property type and access checked before mutation" {
     o.define("org.test.A", "Enabled", "b", true, .Bool(false))?
     o.define("org.test.A", "Count", "u", false, .U32(0))?
     let proxy = Proxy { destination: "org.test.A", path: "/test", interface: "org.test.A" }
-    let m = proxy.set("Enabled", "u", .U32(1))
+    let m = proxy.set_typed("Enabled", "u", .U32(1)).msg
     m.serial = 9
-    assert o.handle(m)?.reply.error == "org.freedesktop.DBus.Error.InvalidArgs"
+    assert o.handle(m)?.reply.msg.error == "org.freedesktop.DBus.Error.InvalidArgs"
     assert o.read("org.test.A", "Enabled")? is .Bool(false)
     m.body[1] = .Text("Count")
-    assert o.handle(m)?.reply.error == "org.freedesktop.DBus.Error.PropertyReadOnly"
+    assert o.handle(m)?.reply.msg.error == "org.freedesktop.DBus.Error.PropertyReadOnly"
     m.body[1] = .Text("Enabled")
     m.body[2] = variant("b", .Bool(true))
     let res = o.handle(m)?
-    assert res.reply.reply == 9
+    assert res.reply.msg.reply == 9
     let .Some(change) = res.changed else { fail Error.Type }
-    assert change.member == "PropertiesChanged"
+    assert change.msg.member == "PropertiesChanged"
     assert o.read("org.test.A", "Enabled")? is .Bool(true)
 }
 
@@ -26,9 +26,9 @@ test "introspection and method routing enforce declared input" {
     let proxy = Proxy { destination: "org.test.A", path: "/test", interface: "org.test.A" }
     let xml = o.xml()?
     assert xml.contains("<arg type='a{sv}' direction='in'/><arg type='(bu)' direction='in'/>")
-    let wrong = proxy.call("Echo", "", [])
+    let wrong = proxy.call_typed("Echo", "", []).msg
     assert o.route(wrong)? is .Some(_)
-    let right = proxy.call("Echo", "a{sv}(bu)", [.Array([]), .Record([.Bool(true), .U32(0)])])
+    let right = proxy.call_typed("Echo", "a{sv}(bu)", [.Array([]), .Record([.Bool(true), .U32(0)])]).msg
     assert o.route(right)? is .None
 }
 
@@ -36,7 +36,7 @@ test "oversized property replacement leaves prior value intact" {
     let o = Object.new("/test")?
     o.define("org.test.A", "Blob", "ay", true, .Bytes([1]))?
     let b = std.bytes.Bytes.zeroed(MAX_FRAME - 1024)
-    assert (try o.update("org.test.A", "Blob", .Bytes(b.into_vec()))) is .Err(.Limit)
+    assert (try o.update("org.test.A", "Blob", .Bytes(b.into_vec()))) is .Err(.Limit(_))
     let .Bytes(old) = o.read("org.test.A", "Blob")? else { fail Error.Type }
     assert old.len() == 1
 }
@@ -47,10 +47,10 @@ test "known interfaces without properties return empty dictionaries" {
     let names: Vec<str> = ["org.test.A", PEER.clone(), INTRO.clone(), PROPERTIES.clone()]
     for name in names {
         let p = Proxy { destination: "org.test.A", path: "/test", interface: name.clone() }
-        let result = o.handle(p.get_all())?
-        assert result.reply.kind == Kind.Return
-        assert result.reply.sig == "a{sv}"
-        let .Array(entries) = result.reply.body[0] else { fail Error.Type }
+        let result = o.handle(p.get_all().msg)?
+        assert result.reply.msg.kind == Kind.Return
+        assert result.reply.msg.sig == "a{sv}"
+        let .Array(entries) = result.reply.msg.body[0] else { fail Error.Type }
         assert entries.len() == 0
     }
     assert (try o.method(Method { interface: PEER.clone(), member: "Ping" })) is .Err(.Name)
@@ -62,14 +62,27 @@ test "empty property interface consistently picks first registered name" {
     o.define("org.test.A", "Count", "u", true, .U32(1))?
     o.define("org.test.B", "Count", "u", true, .U32(2))?
     let p = Proxy { destination: "org.test.A", path: "/test", interface: "" }
-    let result = o.handle(p.set("Count", "u", .U32(3)))?
+    let result = o.handle(p.set_typed("Count", "u", .U32(3)).msg)?
     let .Some(change) = result.changed else { fail Error.Type }
-    assert change.body[0] is .Text("org.test.A")
+    assert change.msg.body[0] is .Text("org.test.A")
     assert o.read("org.test.B", "Count")? is .U32(2)
-    let reply = o.handle(p.get("Count"))?
-    let .Variant { inner, .. } = reply.reply.body[0] else { fail Error.Type }
+    let reply = o.handle(p.get("Count").msg)?
+    let .Variant { inner, .. } = reply.reply.msg.body[0] else { fail Error.Type }
     assert inner.view() is .U32(3)
-    let all_props = o.handle(p.get_all())?
-    let .Array(entries) = all_props.reply.body[0] else { fail Error.Type }
+    let all_props = o.handle(p.get_all().msg)?
+    let .Array(entries) = all_props.reply.msg.body[0] else { fail Error.Type }
     assert entries.len() == 1
+}
+
+test "declared outputs drive application replies" {
+    let o = Object.new("/")?
+    o.method(Method { interface: "org.test.A", member: "Count", output: "u" })?
+    let p = Proxy { destination: "org.test.A", path: "/", interface: "org.test.A" }
+    let m = decode(p.call("Count", [])?.frame(12)?)?
+    assert o.route(m)? is .None
+    let response = o.answer(m, [.U32(5)])?
+    let parsed = decode(response.reply.frame(9)?)?
+    assert parsed.reply() == 12 && parsed.sig() == "u"
+    let bad = o.answer(m, [.Bool(true)])?
+    assert (try bad.reply.frame(9)) is .Err(.Mismatch { .. })
 }

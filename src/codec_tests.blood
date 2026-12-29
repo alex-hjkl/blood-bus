@@ -2,11 +2,10 @@ namespace bus
 
 test "nested dictionary round trip" {
     let proxy = Proxy { destination: "org.test.App", path: "/", interface: "org.test.App" }
-    let m = proxy.call("Set", "a{sv}", [
+    let m = proxy.call_typed("Set", "a{sv}", [
         .Array([property("Volume", "d", .Double(0.5)), property("Artists", "as", .Array([.Text("Zoë")]))])
     ])
-    m.serial = 1
-    let bytes = encode(m)?
+    let bytes = m.frame(1)?
     let parsed = decode(bytes)?
     assert parsed.member == "Set"
     assert encode(parsed)? == bytes
@@ -38,7 +37,7 @@ test "big endian return with header padding" {
     assert m.reply == 2
     assert m.body[0] is .U32(16909060)
     data[31] = 1
-    assert (try decode(data)) is .Err(.Padding)
+    assert (try decode(data)) is .Err(.Padding(31))
 }
 
 test "array length excludes leading alignment even when empty" {
@@ -89,14 +88,14 @@ test "reject every truncated prefix and trailing byte" {
 test "malformed header lengths duplicates and types" {
     let bytes = encode(sample("b", [.Bool(false)]))?
     bytes[32] = 2
-    assert (try decode(bytes)) is .Err(.Type)
+    assert (try decode(bytes)) is .Err(.InvalidBoolean(_))
     bytes[24] = 5
-    assert (try decode(bytes)) is .Err(.Header)
+    assert (try decode(bytes)) is .Err(.HeaderField { .. })
     bytes[24] = 8
     bytes[18] = 'i'
-    assert (try decode(bytes)) is .Err(.Header)
+    assert (try decode(bytes)) is .Err(.HeaderField { .. })
     bytes.put_u32_le(4, std.u32.MAX)
-    assert (try frame_size(bytes)) is .Err(.Limit)
+    assert (try frame_size(bytes)) is .Err(.Limit(_))
     bytes.put_u32_le(8, 0)
     assert (try frame_size(bytes)) is .Err(.Header)
 }
@@ -104,14 +103,14 @@ test "malformed header lengths duplicates and types" {
 test "invalid UTF8 embedded NUL terminator and variant" {
     let bytes = encode(sample("s", [.Text("hi")]))?
     bytes[36] = 255
-    assert (try decode(bytes)) is .Err(.Text)
+    assert (try decode(bytes)) is .Err(.InvalidText(_))
     bytes[36] = 0
-    assert (try decode(bytes)) is .Err(.Text)
+    assert (try decode(bytes)) is .Err(.InvalidText(_))
     bytes[36] = 'h'
     bytes[38] = 'x'
-    assert (try decode(bytes)) is .Err(.Text)
+    assert (try decode(bytes)) is .Err(.InvalidText(_))
     assert (try encode(sample("v", [variant("uu", .U32(0))]))) is .Err(.Signature)
-    assert (try encode(sample("u", [.I32(0)]))) is .Err(.Type)
+    assert (try encode(sample("u", [.I32(0)]))) is .Err(.Mismatch { .. })
     assert (try encode(sample("u", []))) is .Err(.Type)
 }
 
@@ -121,7 +120,7 @@ test "variant recursion limit" {
     let m = sample("v", [move v])
     let data = encode(m)?
     assert encode(decode(data)?)? == data
-    assert (try encode(sample("v", [variant("v", m.body[0].clone())]))) is .Err(.Limit)
+    assert (try encode(sample("v", [variant("v", m.body[0].clone())]))) is .Err(.Limit(_))
 }
 
 test "property numerical bit patterns" (seed: u64, mut t: std.Tape) {
@@ -156,7 +155,7 @@ test "byte limit applies before allocation" {
     header.put_u32_le(4, (MAX_FRAME - header.len()).to_u32())
     assert frame_size(header)? == MAX_FRAME
     header.put_u32_le(4, (MAX_FRAME - header.len() + 1).to_u32())
-    assert (try frame_size(header)) is .Err(.Limit)
+    assert (try frame_size(header)) is .Err(.Limit(_))
 }
 
 test "expanded array cannot exceed the node budget" {
@@ -165,7 +164,7 @@ test "expanded array cannot exceed the node budget" {
     bytes.put_u32_le(4, (n + 4).to_u32())
     bytes.put_u32_le(bytes.len() - 4, n.to_u32())
     bytes.push_bytes(std.bytes.Bytes.zeroed(n))
-    assert (try decode(bytes)) is .Err(.Limit)
+    assert (try decode(bytes)) is .Err(.Limit(_))
 }
 
 test "unknown header still has to be a valid variant" {
@@ -174,7 +173,7 @@ test "unknown header still has to be a valid variant" {
     bytes.push_bytes([99, 1, 'b', 0, 1, 0, 0, 0])
     assert decode(bytes)?.kind == Kind.Return
     bytes[28] = 2
-    assert (try decode(bytes)) is .Err(.Type)
+    assert (try decode(bytes)) is .Err(.InvalidBoolean(_))
 }
 
 test "fuzz container shapes" (seed: u64, mut t: std.Tape) {
@@ -197,7 +196,7 @@ test "fuzz container shapes" (seed: u64, mut t: std.Tape) {
             },
             _ => {
                 sig = "a{s$sig}"
-                value = .Array([.Record([.Text("key"), move value])])
+                value = .Array([.Entry([.Text("key"), move value])])
             },
         }
     }
@@ -208,7 +207,7 @@ test "fuzz container shapes" (seed: u64, mut t: std.Tape) {
 test "terminal arrays still count as containers at the nesting limit" {
     let v = Value.Bytes([])
     for i in 0..64 { v = variant(if i == 0 { "ay" } else { "v" }, move v) }
-    assert (try encode(sample("v", [move v]))) is .Err(.Limit)
+    assert (try encode(sample("v", [move v]))) is .Err(.Limit(_))
 
     // Build the invalid frame independently of the encoder's depth check.
     let data = encode(sample("v", [variant("y", .Byte(0))]))?
@@ -220,6 +219,34 @@ test "terminal arrays still count as containers at the nesting limit" {
         pad(mut wire, 4)
         wire.push_u32_le(0)
         wire.put_u32_le(4, (wire.len() - start).to_u32())
-        assert (try decode(wire)) is .Err(.Limit)
+        assert (try decode(wire)) is .Err(.Limit(_))
     }
+}
+
+test "inference distinguishes dictionaries structs and empty arrays" {
+    let p = Proxy { destination: "org.test.A", interface: "org.test.A", path: "/" }
+    let m = p.call("Echo", [.Double(0.5), .Bytes([]), .Record([.Text("a"), .Bool(true)]),
+        .Array([property("x", "s", .Text("hi"))])])?
+    let data = m.frame(42)?
+    let parsed = decode(data)?
+    assert parsed.serial() == 42
+    assert parsed.sig() == "day(sb)a{sv}"
+    assert (try p.call("Echo", [.Array([])])) is .Err(.AmbiguousArray)
+    let mixed = p.call("Echo", [.Array([.U32(0), .Bool(true)])])?
+    assert (try mixed.frame(1)) is .Err(.Mismatch { at: 1, expected: 'u', actual: 'b' })
+}
+
+test "fuzz malformed nested array lengths" (seed: u64, mut t: std.Tape) {
+    let n = t.pick(64)
+    let blob = std.bytes.Bytes.zeroed(n)
+    let data = encode(sample("aay", [.Array([.Bytes(blob.into_vec())])]))?
+    let length_at = data.len() - n - 4
+    data.put_u32_le(length_at, (n + 1 + seed % 256).to_u32())
+    assert (try decode(data)) is .Err(.Truncated(_))
+}
+
+test "remote failures preserve their error name and human message" {
+    let m = Message { kind: .Fault, serial: 1, reply: 2, error: "org.test.Denied",
+        sig: "s", body: [.Text("read only")] }
+    assert (try m.check()) is .Err(.Fault { name: "org.test.Denied", reason: "read only" })
 }
