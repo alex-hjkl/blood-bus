@@ -1,0 +1,222 @@
+namespace bus
+
+/// A single owner serializes reads and writes. Close even after failure.
+/// Partial writes and invalid frames poison the stream.
+pub linear struct Connection {
+    priv fd: std.os.Fd, priv poll: std.sys.Poller,
+    priv next: u32 = 1, priv broken: bool = false,
+    priv queued: Vec<Vec<u8>> = [], priv pending: u64 = 0,
+    priv rx: std.bytes.Bytes, priv unique: str = ""
+}
+
+pub fn Connection.unique_name(c: Connection) -> view str { c.unique }
+pub fn Connection.socket(c: Connection) -> std.os.BorrowedFd from { c } { c.fd.borrow() }
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
+    discard_poll(mut c.poll)
+    let Connection { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn remaining(until: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail Error.Timeout }
+    until - now
+}
+
+priv fn wait_io(mut c: Connection, writing: bool, until: u64)
+    needs { std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+    let events: Vec<std.sys.PollEvent> = []
+    let timeout = std.num.min<u64>(remaining(until)?, 2_147_483_647_000_000)
+    let _ = std.sys.Poll.wait(mut c.poll, mut events, .Some(timeout))?
+}
+
+priv fn write_all(mut c: Connection, b: std.bytes.Bytes, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let pos: u64 = 0
+    c.broken = true
+    while pos < b.len() {
+        let _ = remaining(until)?
+        match (try std.sys.Net.send_from(c.fd, b, pos)) {
+            .Ok(n) => {
+                if n == 0 { fail Error.Closed }
+                pos += n
+            },
+            .Err(e) if e.kind is .WouldBlock => wait_io(mut c, true, until)?,
+            .Err(e) => fail e,
+        }
+    }
+    c.broken = false
+}
+
+priv fn fill(mut c: Connection, size: u64, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    while c.rx.len() < size {
+        let _ = remaining(until)?
+        let n = size - c.rx.len()
+        match (try std.sys.Net.recv_upto(c.fd, mut c.rx, n)) {
+            .Ok(0) => fail Error.Closed,
+            .Ok(_) => continue,
+            .Err(e) if e.kind is .WouldBlock => wait_io(mut c, false, until)?,
+            .Err(e) => fail e,
+        }
+    }
+}
+
+/// Write one message by an absolute monotonic deadline in nanoseconds.
+pub fn Connection.send(mut c: Connection, move m: Message, until: u64) -> u32
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if c.broken { fail Error.Closed }
+    if c.next == 0 { fail Error.Limit }
+    m.serial = c.next
+    let bytes = encode(m)?
+    write_all(mut c, std.bytes.Bytes.from_vec(move bytes), until)?
+    c.next = if c.next == std.u32.MAX { 0 } else { c.next + 1 }
+    m.serial
+}
+
+/// Result of a bounded read. Progress means call again without waiting
+/// for another readiness edge. Pending means wait for readability.
+pub enum Read { Ready(Message), Progress, Pending }
+
+priv fn dequeue(mut c: Connection) -> Message fails { Error } {
+    let bytes = try { c.queued.remove(0)? } catch { std.NotFound {} => fail Error.Closed }
+    c.pending -= bytes.len()
+    decode(bytes)?
+}
+
+/// Deliver a queued frame or attempt at most one nonblocking socket read.
+/// The caller controls fairness and can yield after any Progress result.
+pub fn Connection.try_receive(mut c: Connection) -> Read
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if c.broken { fail Error.Closed }
+    if c.queued.len() > 0 { return .Ready(dequeue(mut c)?) }
+    let result = read_step(mut c)?
+    if result is .Ready(_) { c.rx.clear() }
+    move result
+}
+
+/// Read one message. A timeout preserves a partially received frame.
+pub fn Connection.receive(mut c: Connection, until: u64) -> Message
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if c.broken { fail Error.Closed }
+    if c.queued.len() > 0 { return dequeue(mut c)? }
+    let m = read_frame(mut c, until)?
+    c.rx.clear()
+    move m
+}
+
+// Leave complete bytes in rx until the caller has chosen whether to queue them.
+priv fn read_step(mut c: Connection) -> Read needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    c.broken = true
+    let size = if c.rx.len() < 16 { 16u64 } else { frame_size(c.rx)? }
+    let n = size - c.rx.len()
+    if n > 0 {
+        match (try std.sys.Net.recv_upto(c.fd, mut c.rx, n)) {
+            .Ok(0) => fail Error.Closed,
+            .Ok(_) => {},
+            .Err(e) if e.kind is .WouldBlock => {
+                c.broken = false
+                return .Pending
+            },
+            .Err(e) => fail e,
+        }
+    }
+    if c.rx.len() < 16 || c.rx.len() < frame_size(c.rx)? {
+        c.broken = false
+        return .Progress
+    }
+    let m = decode(c.rx)?
+    c.broken = false
+    if m.kind is .Unknown(_) {
+        c.rx.clear()
+        return .Progress
+    }
+    .Ready(move m)
+}
+
+priv fn read_frame(mut c: Connection, until: u64) -> Message
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    loop {
+        let _ = remaining(until)?
+        let result = read_step(mut c)?
+        match move result {
+            .Ready(m) => return move m,
+            .Progress => continue,
+            .Pending => wait_io(mut c, false, until)?,
+        }
+    }
+}
+
+priv fn attach(move fd: std.os.Fd) -> Connection needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poll = std.sys.Poll.open()?
+    errdefer discard_poll(mut poll)
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    Connection { fd, poll, rx: std.bytes.Bytes.with_capacity(256) }
+}
+
+priv fn discard_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    // Cleanup must remain callable from defer even after a socket error.
+    if (try std.sys.Poll.close(mut poll)) is .Err(_) { return }
+}
+
+
+/// Send a call and wait for its return or error. Preserve unrelated frames
+/// in arrival order, bounded by 64 frames and MAX_FRAME bytes.
+pub fn Connection.request(mut c: Connection, move m: Message, until: u64) -> Message
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if m.kind != Kind.Call || (m.flags & 1) != 0 { fail Error.Type }
+    if !valid_bus_name(m.destination) { fail Error.Name }
+    if m.destination != "org.freedesktop.DBus" && !m.destination.starts_with(":") {
+        // Pin both the destination and the expected sender. An ownership
+        // change must not redirect a call after the lookup.
+        let owner = lookup(mut c, m.destination, until)?
+        if owner.kind == Kind.Fault {
+            if owner.error != "org.freedesktop.DBus.Error.NameHasNoOwner" || (m.flags & 2) != 0 {
+                return move owner
+            }
+            let start = driver("StartServiceByName", "su", [.Text(m.destination.clone()), .U32(0)])
+            let started = exchange(mut c, move start, until)?
+            if started.kind == Kind.Fault { return move started }
+            if started.sig != "u" || !(started.body[0] is .U32(1) | .U32(2)) { fail Error.Remote }
+            owner = lookup(mut c, m.destination, until)?
+            if owner.kind == Kind.Fault { return move owner }
+        }
+        if owner.sig != "s" { fail Error.Remote }
+        let .Text(id) = owner.body[0] else { fail Error.Remote }
+        if !id.starts_with(":") || !valid_bus_name(id) { fail Error.Remote }
+        m.destination = id.clone()
+    }
+    exchange(mut c, move m, until)?
+}
+
+priv fn lookup(mut c: Connection, name: str, until: u64) -> Message
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    exchange(mut c, driver("GetNameOwner", "s", [.Text(name.clone())]), until)?
+}
+
+priv fn exchange(mut c: Connection, move m: Message, until: u64) -> Message
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let expected = m.destination.clone()
+    let id = c.send(move m, until)?
+    loop {
+        let reply = read_frame(mut c, until)?
+        let driver_reply = reply.sender == "org.freedesktop.DBus"
+        let sender_ok = reply.sender == expected || (driver_reply && reply.kind == Kind.Fault)
+        if reply.kind is .Return | .Fault && reply.reply == id && sender_ok {
+            c.rx.clear()
+            return move reply
+        }
+        if c.queued.len() >= 64 || c.pending + c.rx.len() > MAX_FRAME {
+            c.broken = true
+            fail Error.Limit
+        }
+        c.pending += c.rx.len()
+        c.queued.push(c.rx.view_of().to_vec())
+        c.rx.clear()
+    }
+}

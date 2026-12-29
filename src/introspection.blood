@@ -1,0 +1,91 @@
+namespace bus
+
+/// A method exported by an Object. Input is checked by route. The
+/// application is responsible for returning the declared output signature.
+pub struct Method { interface: str, member: str, input: str = "", output: str = "" }
+
+priv const PEER: str = "org.freedesktop.DBus.Peer"
+priv const INTRO: str = "org.freedesktop.DBus.Introspectable"
+
+priv fn builtin(iface: str) -> bool {
+    iface == PEER || iface == INTRO || iface == PROPERTIES
+}
+
+priv fn standard_methods() -> Vec<Method> {
+    [
+        Method { interface: PEER.clone(), member: "Ping" },
+        Method { interface: INTRO.clone(), member: "Introspect", output: "s" },
+        Method { interface: PROPERTIES.clone(), member: "Get", input: "ss", output: "v" },
+        Method { interface: PROPERTIES.clone(), member: "GetAll", input: "s", output: "a{sv}" },
+        Method { interface: PROPERTIES.clone(), member: "Set", input: "ssv" }
+    ]
+}
+
+pub fn Object.method(mut o: Object, move spec: Method) fails { Error } {
+    if builtin(spec.interface) || !valid_interface(spec.interface) || !valid_member(spec.member) { fail Error.Name }
+    signature(spec.input)?
+    signature(spec.output)?
+    for item in o.methods {
+        if spec.interface == item.interface && spec.member == item.member { fail Error.Name }
+    }
+    o.methods.push(move spec)
+}
+
+priv fn arguments(mut xml: str, s: str, direction: str) fails { Error } {
+    let i: u64 = 0
+    while i < s.len {
+        let end = end_type(s, i, 0, 0, false)?
+        xml.push("<arg type='${s[i..end]}' direction='$direction'/>")
+        i = end
+    }
+}
+
+priv fn add_interface(mut names: Vec<str>, name: str) {
+    for old in names { if old == name { return } }
+    names.push(name.clone())
+}
+
+/// The only interpolated strings are validated identifiers and signatures.
+/// None of their grammars permits XML metacharacters.
+pub fn Object.xml(o: Object) -> str fails { Error } {
+    let xml = "<node>"
+    let names: Vec<str> = []
+    for p in o.props { add_interface(mut names, p.iface) }
+    for m in o.methods { add_interface(mut names, m.interface) }
+    for name in names {
+        xml.push("<interface name='$name'>")
+        if name == PROPERTIES {
+            xml.push("<signal name='PropertiesChanged'><arg type='s'/><arg type='a{sv}'/><arg type='as'/></signal>")
+        }
+        for p in o.props {
+            if p.iface != name { continue }
+            let access = if p.writable { "readwrite" } else { "read" }
+            xml.push("<property name='${p.name}' type='${p.sig}' access='$access'/>")
+        }
+        for m in o.methods {
+            if m.interface != name { continue }
+            xml.push("<method name='${m.member}'>")
+            arguments(mut xml, m.input, "in")?
+            arguments(mut xml, m.output, "out")?
+            xml.push("</method>")
+        }
+        xml.push("</interface>")
+    }
+    xml.push("</node>")
+    move xml
+}
+
+/// Return None for a declared application method with matching inputs.
+/// Otherwise return the standard reply, property update, or protocol error.
+pub fn Object.route(mut o: Object, m: Message) -> Option<Response> fails { Error } {
+    if m.kind != Kind.Call { fail Error.Type }
+    if m.path == o.path && !builtin(m.interface) {
+        for spec in o.methods {
+            if m.interface == spec.interface && m.member == spec.member {
+                if m.sig != spec.input { return .Some(m.failure(INVALID)) }
+                return .None
+            }
+        }
+    }
+    .Some(o.handle(m)?)
+}

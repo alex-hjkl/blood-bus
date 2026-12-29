@@ -1,0 +1,225 @@
+namespace bus
+
+test "nested dictionary round trip" {
+    let proxy = Proxy { destination: "org.test.App", path: "/", interface: "org.test.App" }
+    let m = proxy.call("Set", "a{sv}", [
+        .Array([property("Volume", "d", .Double(0.5)), property("Artists", "as", .Array([.Text("Zoë")]))])
+    ])
+    m.serial = 1
+    let bytes = encode(m)?
+    let parsed = decode(bytes)?
+    assert parsed.member == "Set"
+    assert encode(parsed)? == bytes
+}
+
+priv fn sample(move sig: str, move body: Vec<Value>) -> Message {
+    Message { kind: .Return, serial: 7, reply: 5, sig, body }
+}
+
+test "all basic values and signed boundaries" {
+    let m = sample("ybnqiuxtdsogay", [
+        .Byte(255), .Bool(true), .I16(-32768), .U16(65535), .I32(std.i32.MIN),
+        .U32(std.u32.MAX), .I64(std.i64.MIN), .U64(std.u64.MAX), .Double(-0.25),
+        .Text("こんにちは"), .Path("/x/1"), .Sig("a(uu)"), .Bytes([0, 1, 255])
+    ])
+    let data = encode(m)?
+    let parsed = decode(data)?
+    assert parsed.body[2] is .I16(-32768)
+    assert parsed.body[6] is .I64(std.i64.MIN)
+    assert encode(parsed)? == data
+}
+
+test "big endian return with header padding" {
+    let data: Vec<u8> = [
+        'B', 2, 0, 1, 0,0,0,4, 0,0,0,1, 0,0,0,15,
+        5,1,'u',0, 0,0,0,2, 8,1,'g',0, 1,'u',0,0, 1,2,3,4
+    ]
+    let m = decode(data)?
+    assert m.reply == 2
+    assert m.body[0] is .U32(16909060)
+    data[31] = 1
+    assert (try decode(data)) is .Err(.Padding)
+}
+
+test "array length excludes leading alignment even when empty" {
+    let data = encode(sample("a(ut)y", [.Array([]), .Byte(7)]))?
+    assert data.len() == 49
+    for i in 40..48 { assert data[i] == 0 }
+    assert decode(data)?.body[1] is .Byte(7)
+    data[40] = 1
+    assert (try decode(data)) is .Err(_)
+}
+
+test "signature grammar and limits" {
+    let bad: Vec<str> = ["a", "()", "a{}", "a{vii}", "a{vs}", "{si}", "a{ssu}", "(u", ")", "a{sa}", "r", "e", "é"]
+    for s in bad { assert (try signature(s)) is .Err(.Signature) }
+    signature("a{sa{sv}}(ayv)")?
+    let s = ""
+    for _i in 0..255 { s.push("u") }
+    signature(s)?
+    s.push("s")
+    assert (try signature(s)) is .Err(.Signature)
+    let a = ""
+    for _i in 0..32 { a.push("a") }
+    signature("${a}i")?
+    assert (try signature("a${a}i")) is .Err(.Signature)
+}
+
+test "path member and bus grammars differ" {
+    assert valid_path("/")
+    assert !valid_path("/a//b")
+    assert !valid_path("/a/")
+    assert !valid_path("/a-b")
+    assert valid_bus_name(":1.23")
+    assert !valid_bus_name("1.23")
+    assert valid_bus_name("test.foo-bar")
+    assert !valid_interface("test.foo-bar")
+    assert !valid_member("x.y")
+    assert !valid_member("9x")
+    assert !valid_interface("no_dot")
+}
+
+test "reject every truncated prefix and trailing byte" {
+    let bytes = encode(sample("a(ii)", [.Array([.Record([.I32(1), .I32(2)])])]))?
+    for i in 0..bytes.len() { assert (try decode(bytes[..i])) is .Err(_) }
+    bytes.push(0)
+    assert (try decode(bytes)) is .Err(.Header)
+}
+
+test "malformed header lengths duplicates and types" {
+    let bytes = encode(sample("b", [.Bool(false)]))?
+    bytes[32] = 2
+    assert (try decode(bytes)) is .Err(.Type)
+    bytes[24] = 5
+    assert (try decode(bytes)) is .Err(.Header)
+    bytes[24] = 8
+    bytes[18] = 'i'
+    assert (try decode(bytes)) is .Err(.Header)
+    bytes.put_u32_le(4, std.u32.MAX)
+    assert (try frame_size(bytes)) is .Err(.Limit)
+    bytes.put_u32_le(8, 0)
+    assert (try frame_size(bytes)) is .Err(.Header)
+}
+
+test "invalid UTF8 embedded NUL terminator and variant" {
+    let bytes = encode(sample("s", [.Text("hi")]))?
+    bytes[36] = 255
+    assert (try decode(bytes)) is .Err(.Text)
+    bytes[36] = 0
+    assert (try decode(bytes)) is .Err(.Text)
+    bytes[36] = 'h'
+    bytes[38] = 'x'
+    assert (try decode(bytes)) is .Err(.Text)
+    assert (try encode(sample("v", [variant("uu", .U32(0))]))) is .Err(.Signature)
+    assert (try encode(sample("u", [.I32(0)]))) is .Err(.Type)
+    assert (try encode(sample("u", []))) is .Err(.Type)
+}
+
+test "variant recursion limit" {
+    let v = Value.Byte(1)
+    for i in 0..64 { v = variant(if i == 0 { "y" } else { "v" }, move v) }
+    let m = sample("v", [move v])
+    let data = encode(m)?
+    assert encode(decode(data)?)? == data
+    assert (try encode(sample("v", [variant("v", m.body[0].clone())]))) is .Err(.Limit)
+}
+
+test "property numerical bit patterns" (seed: u64, mut t: std.Tape) {
+    let n = t.pick_any()
+    let bytes = encode(sample("utxd", [.U32(seed.to_u32()), .U64(n), .I64(n.to_i64()), .Double(std.f64.from_bits(n))]))?
+    let m = decode(bytes)?
+    assert encode(m)? == bytes
+}
+
+test "fuzz arbitrary and mutated frames" (seed: u64, mut t: std.Tape) {
+    let data = encode(sample("a{sv}", [.Array([property("x", "as", .Array([.Text("test")]))])]))?
+    let count = t.pick(12) + 1 + seed % 2
+    for _i in 0..count {
+        let i = t.pick(data.len())
+        data[i] = t.pick(256).to_u8()
+    }
+    if (try decode(data)) is .Ok(m) {
+        if m.kind is .Unknown(_) { return }
+        let canonical = encode(m)?
+        assert encode(decode(canonical)?)? == canonical
+    }
+    let raw: Vec<u8> = []
+    for _i in 0..t.pick(128) { raw.push(t.pick(256).to_u8()) }
+    if (try decode(raw)) is .Ok(m) { assert m.serial != 0 }
+    if (try std.bytes.to_str(raw)) is .Ok(s) {
+        if (try signature(s)) is .Ok(_) { assert s.len <= 255 }
+    }
+}
+
+test "byte limit applies before allocation" {
+    let header = encode(sample("", []))?
+    header.put_u32_le(4, (MAX_FRAME - header.len()).to_u32())
+    assert frame_size(header)? == MAX_FRAME
+    header.put_u32_le(4, (MAX_FRAME - header.len() + 1).to_u32())
+    assert (try frame_size(header)) is .Err(.Limit)
+}
+
+test "expanded array cannot exceed the node budget" {
+    let bytes = encode(sample("aq", [.Array([])]))?
+    let n = MAX_VALUES * 2
+    bytes.put_u32_le(4, (n + 4).to_u32())
+    bytes.put_u32_le(bytes.len() - 4, n.to_u32())
+    bytes.push_bytes(std.bytes.Bytes.zeroed(n))
+    assert (try decode(bytes)) is .Err(.Limit)
+}
+
+test "unknown header still has to be a valid variant" {
+    let bytes = encode(sample("", []))?
+    bytes.put_u32_le(12, 16)
+    bytes.push_bytes([99, 1, 'b', 0, 1, 0, 0, 0])
+    assert decode(bytes)?.kind == Kind.Return
+    bytes[28] = 2
+    assert (try decode(bytes)) is .Err(.Type)
+}
+
+test "fuzz container shapes" (seed: u64, mut t: std.Tape) {
+    let sig = "u"
+    let value = Value.U32(seed.to_u32())
+    let levels = t.pick(13)
+    for _i in 0..levels {
+        match t.pick(4) {
+            0 => {
+                value = variant(move sig, move value)
+                sig = "v"
+            },
+            1 => {
+                sig = "a$sig"
+                value = .Array([move value])
+            },
+            2 => {
+                sig = "(y${sig}t)"
+                value = .Record([.Byte(t.pick(256).to_u8()), move value, .U64(t.pick_any())])
+            },
+            _ => {
+                sig = "a{s$sig}"
+                value = .Array([.Record([.Text("key"), move value])])
+            },
+        }
+    }
+    let bytes = encode(sample(move sig, [move value]))?
+    assert encode(decode(bytes)?)? == bytes
+}
+
+test "terminal arrays still count as containers at the nesting limit" {
+    let v = Value.Bytes([])
+    for i in 0..64 { v = variant(if i == 0 { "ay" } else { "v" }, move v) }
+    assert (try encode(sample("v", [move v]))) is .Err(.Limit)
+
+    // Build the invalid frame independently of the encoder's depth check.
+    let data = encode(sample("v", [variant("y", .Byte(0))]))?
+    let start = data.len() - 4
+    for elem in b"yu" {
+        let wire = data[..start].to_vec()
+        for _i in 0..63 { wire.push_bytes([1, 'v', 0]) }
+        wire.push_bytes([2, 'a', elem, 0])
+        pad(mut wire, 4)
+        wire.push_u32_le(0)
+        wire.put_u32_le(4, (wire.len() - start).to_u32())
+        assert (try decode(wire)) is .Err(.Limit)
+    }
+}

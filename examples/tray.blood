@@ -1,0 +1,52 @@
+/// A one-shot StatusNotifierItem. Click the icon to dismiss it.
+namespace demo.tray
+
+priv const ITEM: str = "org.kde.StatusNotifierItem"
+
+priv fn item() -> bus.Object fails { bus.Error } {
+    let o = bus.Object.new("/StatusNotifierItem")?
+    o.define(ITEM.clone(), "Id", "s", false, .Text("blood-bus"))?
+    o.define(ITEM.clone(), "Title", "s", false, .Text("Click to dismiss"))?
+    o.define(ITEM.clone(), "Status", "s", false, .Text("Active"))?
+    o.define(ITEM.clone(), "Category", "s", false, .Text("ApplicationStatus"))?
+    o.define(ITEM.clone(), "IconName", "s", false, .Text("dialog-information"))?
+    o.define(ITEM.clone(), "ItemIsMenu", "b", false, .Bool(false))?
+    o.define(ITEM.clone(), "Menu", "o", false, .Path("/NO_DBUSMENU"))?
+    o.define(ITEM.clone(), "WindowId", "i", false, .I32(0))?
+    let pixels: Vec<u8> = []
+    for _i in 0..256 { pixels.push_bytes([255, 190, 30, 60]) }
+    o.define(ITEM.clone(), "IconPixmap", "a(iiay)", false, .Array([
+        .Record([.I32(16), .I32(16), .Bytes(move pixels)])
+    ]))?
+    o.define(ITEM.clone(), "ToolTip", "(sa(iiay)ss)", false, .Record([
+        .Text("dialog-information"), .Array([]), .Text("Blood Bus"), .Text("Click to dismiss")
+    ]))?
+    o.method(bus.Method { interface: ITEM.clone(), member: "Activate", input: "ii" })?
+    move o
+}
+
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let o = item()?
+        let until = std.sys.Clock.now() + 5_000_000_000
+        let c = bus.session(until)?
+        defer bus.Connection.close(move c)
+        let watcher = bus.Proxy { destination: "org.kde.StatusNotifierWatcher",
+            path: "/StatusNotifierWatcher", interface: "org.kde.StatusNotifierWatcher" }
+        let register = watcher.call("RegisterStatusNotifierItem", "s", [.Text("/StatusNotifierItem")])
+        let result = c.request(move register, until)?
+        if result.kind != bus.Kind.Return { fail bus.Error.Remote }
+        loop {
+            let m = c.receive(std.u64.MAX)?
+            if m.kind != bus.Kind.Call { continue }
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            let routed = o.route(m)?
+            if move routed is .Some(response) {
+                c.respond(m, move response, deadline)?
+            } else {
+                c.respond(m, m.success(), deadline)?
+                break
+            }
+        }
+    }
+}

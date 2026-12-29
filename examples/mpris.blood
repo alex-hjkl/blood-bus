@@ -1,0 +1,81 @@
+/// In-memory media controls. No audio backend or UI.
+namespace demo.mpris
+
+priv const PATH: str = "/org/mpris/MediaPlayer2"
+priv const ROOT: str = "org.mpris.MediaPlayer2"
+priv const PLAYER: str = "org.mpris.MediaPlayer2.Player"
+
+priv fn player() -> bus.Object fails { bus.Error } {
+    let o = bus.Object.new(PATH.clone())?
+    o.method(bus.Method { interface: ROOT.clone(), member: "Quit" })?
+    let methods: Vec<str> = ["Play", "Pause", "PlayPause", "Stop", "Next", "Previous"]
+    for key in methods { o.method(bus.Method { interface: PLAYER.clone(), member: key.clone() })? }
+    o.define(ROOT.clone(), "Identity", "s", false, .Text("Blood Bus"))?
+    o.define(ROOT.clone(), "CanQuit", "b", false, .Bool(true))?
+    o.define(ROOT.clone(), "CanRaise", "b", false, .Bool(false))?
+    o.define(ROOT.clone(), "HasTrackList", "b", false, .Bool(false))?
+    o.define(ROOT.clone(), "SupportedUriSchemes", "as", false, .Array([]))?
+    o.define(ROOT.clone(), "SupportedMimeTypes", "as", false, .Array([]))?
+    o.define(PLAYER.clone(), "PlaybackStatus", "s", false, .Text("Stopped"))?
+    o.define(PLAYER.clone(), "Metadata", "a{sv}", false, .Array([
+        bus.property("mpris:trackid", "o", .Path("/org/mpris/MediaPlayer2/Track/1")),
+        bus.property("xesam:title", "s", .Text("Night Bus")),
+        bus.property("xesam:artist", "as", .Array([.Text("Blood")])),
+        bus.property("mpris:length", "x", .I64(180000000))
+    ]))?
+    o.define(PLAYER.clone(), "Volume", "d", true, .Double(0.5))?
+    o.define(PLAYER.clone(), "Position", "x", false, .I64(0))?
+    let rates: Vec<str> = ["Rate", "MinimumRate", "MaximumRate"]
+    for key in rates { o.define(PLAYER.clone(), key.clone(), "d", false, .Double(1.0))? }
+    let yes: Vec<str> = ["CanControl", "CanPlay", "CanPause"]
+    for key in yes { o.define(PLAYER.clone(), key.clone(), "b", false, .Bool(true))? }
+    let no: Vec<str> = ["CanGoNext", "CanGoPrevious", "CanSeek"]
+    for key in no { o.define(PLAYER.clone(), key.clone(), "b", false, .Bool(false))? }
+    move o
+}
+
+priv fn handle(mut o: bus.Object, m: bus.Message) -> bus.Response fails { bus.Error } {
+    if m.path != PATH { return o.handle(m)? }
+    if m.interface == bus.PROPERTIES && m.member == "Set" && m.sig == "ssv" {
+        if m.body[2] is .Variant { inner, .. } {
+            if inner.view() is .Double(x) {
+                if !x.is_finite() { return m.failure("org.freedesktop.DBus.Error.InvalidArgs") }
+                if x < 0.0 && m.body[0] is .Text(iface) && (iface == PLAYER || iface == "") && m.body[1] is .Text("Volume") {
+                    return bus.Response { reply: m.answer("", []), changed: .Some(o.update(PLAYER, "Volume", .Double(0.0))?) }
+                }
+            }
+        }
+    }
+    let routed = o.route(m)?
+    if move routed is .Some(response) { return move response }
+    if m.sig != "" { return m.failure("org.freedesktop.DBus.Error.InvalidArgs") }
+    let playing = o.read(PLAYER, "PlaybackStatus")? is .Text("Playing")
+    let state = match m.member {
+        "Play" => "Playing", "Pause" => "Paused", "Stop" => "Stopped",
+        "PlayPause" => if playing { "Paused" } else { "Playing" },
+        "Next" | "Previous" => return m.success(),
+        _ => return m.failure("org.freedesktop.DBus.Error.UnknownMethod"),
+    }
+    let change = o.update(PLAYER, "PlaybackStatus", .Text(move state))?
+    bus.Response { reply: m.answer("", []), changed: .Some(move change) }
+}
+
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let o = player()?
+        let until = std.sys.Clock.now() + 5_000_000_000
+        let c = bus.session(until)?
+        defer bus.Connection.close(move c)
+        c.claim("org.mpris.MediaPlayer2.blood", until)?
+        loop {
+            let m = c.receive(std.u64.MAX)?
+            if m.kind != bus.Kind.Call { continue }
+            let deadline = std.sys.Clock.now() + 5_000_000_000
+            if m.path == PATH && m.interface == ROOT && m.member == "Quit" && m.sig == "" {
+                c.respond(m, m.success(), deadline)?
+                break
+            }
+            c.respond(m, handle(mut o, m)?, deadline)?
+        }
+    }
+}

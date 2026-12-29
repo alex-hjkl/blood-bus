@@ -1,0 +1,94 @@
+namespace bus
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Signature, Name, Type, Truncated, Padding, Text, Limit, Header,
+    Unsupported, Address, Auth, Closed, Timeout, Remote
+}
+
+priv fn basic(c: u8) -> bool {
+    match c {
+        'y' | 'b' | 'n' | 'q' | 'i' | 'u' | 'x' | 't' | 'd' | 's' | 'o' | 'g' | 'h' => true,
+        _ => false,
+    }
+}
+
+/// Return the position after one complete type. Dictionary entries are legal
+/// only as the immediate element type of an array.
+priv fn end_type(s: str, i: u64, arrays: u64, records: u64, entry: bool) -> u64 fails { Error } {
+    if i >= s.len || arrays > 32 || records > 32 { fail Error.Signature }
+    let c = s.byte(i)
+    let p = i + 1
+    if basic(c) || c == 'v' { return p }
+    if c == 'a' { return end_type(s, p, arrays + 1, records, true)? }
+    if c == '{' && entry && p < s.len && basic(s.byte(p)) {
+        p = end_type(s, p + 1, arrays, records + 1, false)?
+        if p < s.len && s.byte(p) == '}' { return p + 1 }
+    }
+    if c == '(' {
+        p = end_type(s, p, arrays, records + 1, false)?
+        while p < s.len {
+            if s.byte(p) == ')' { return p + 1 }
+            p = end_type(s, p, arrays, records + 1, false)?
+        }
+    }
+    fail Error.Signature
+}
+
+/// Validate a complete D-Bus signature, including the empty signature.
+pub fn signature(s: str) fails { Error } {
+    if s.len > 255 { fail Error.Signature }
+    let p: u64 = 0
+    while p < s.len { p = end_type(s, p, 0, 0, false)? }
+}
+
+priv fn single(s: str) fails { Error } {
+    if s.len > 255 || end_type(s, 0, 0, 0, false)? != s.len { fail Error.Signature }
+}
+
+priv fn alignment(c: u8) -> u64 {
+    match c {
+        'y' | 'g' | 'v' => 1,
+        'n' | 'q' => 2,
+        'i' | 'u' | 'b' | 's' | 'o' | 'a' | 'h' => 4,
+        _ => 8,
+    }
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
+
+pub fn valid_path(s: str) -> bool {
+    if s == "/" { return true }
+    if s.len < 2 || s.byte(0) != '/' { return false }
+    let first = true
+    for i in 1..s.len {
+        let c = s.byte(i)
+        if !letter(c) && !digit(c) && (first || c != '/') { return false }
+        first = c == '/'
+    }
+    !first
+}
+
+priv fn name(s: str, bus_name: bool, member: bool) -> bool {
+    if s.len == 0 || s.len > 255 { return false }
+    let unique = bus_name && s.byte(0) == ':'
+    let start: u64 = if unique { 1 } else { 0 }
+    let first = true
+    let dotted = false
+    for i in start..s.len {
+        let c = s.byte(i)
+        if c == '.' && !member && !first {
+            first = true
+            dotted = true
+        } else {
+            if !letter(c) && !(bus_name && c == '-') && !((unique || !first) && digit(c)) { return false }
+            first = false
+        }
+    }
+    !first && (member || dotted)
+}
+
+pub fn valid_interface(s: str) -> bool { name(s, false, false) }
+pub fn valid_member(s: str) -> bool { name(s, false, true) }
+pub fn valid_bus_name(s: str) -> bool { name(s, true, false) }

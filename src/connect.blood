@@ -1,0 +1,146 @@
+namespace bus
+
+priv fn hex(c: u8) -> u8 fails { Error } {
+    if digit(c) { return c - '0' }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    fail Error.Address
+}
+
+priv fn check_guid(s: str) fails { Error } {
+    if s.len != 32 { fail Error.Address }
+    for i in 0..s.len { let _ = hex(s.byte(i))? }
+}
+
+priv fn unescape(s: str) -> str fails { Error } {
+    let b: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len {
+        let c = s.byte(i)
+        if c == '%' {
+            if s.len - i < 3 { fail Error.Address }
+            c = hex(s.byte(i+1))? * 16 + hex(s.byte(i+2))?
+            i += 2
+        } else if !letter(c) && !digit(c) && c != '/' && c != '.' && c != '-' && c != 92 {
+            fail Error.Address
+        }
+        if c == 0 { fail Error.Address }
+        b.push(c)
+        i += 1
+    }
+    try { std.bytes.to_str(b)? } catch { std.Malformed { .. } => fail Error.Address }
+}
+
+priv fn address(s: str) -> (str, str) fails { Error } {
+    if s.len > 4096 || !s.starts_with("unix:") { fail Error.Address }
+    let path = ""
+    let guid = ""
+    let parts = s[5..].clone().split(",")
+    for item in parts {
+        if item.starts_with("path=") && path == "" {
+            path = unescape(item[5..])?
+            if !path.starts_with("/") || path.len > 107 { fail Error.Address }
+        } else if item.starts_with("guid=") && guid == "" {
+            guid = unescape(item[5..])?
+            check_guid(guid)?
+        } else { fail Error.Address }
+    }
+    if path == "" { fail Error.Address }
+    (move path, move guid)
+}
+
+priv fn line(mut c: Connection, until: u64) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    c.rx.clear()
+    for i in 1..=512u64 {
+        fill(mut c, i, until)?
+        if i >= 2 && c.rx.view_of()[i-1] == 10 && c.rx.view_of()[i-2] == 13 {
+            let s = try { c.rx.to_str_range(0, i-2)? } catch { std.Malformed { .. } => fail Error.Auth }
+            c.rx.clear()
+            return move s
+        }
+    }
+    fail Error.Auth
+}
+
+priv fn authenticate(mut c: Connection, guid: str, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let auth = std.bytes.Bytes.with_capacity(32)
+    auth.push_byte(0)
+    auth.push_str("AUTH EXTERNAL\r\n")
+    write_all(mut c, auth, until)?
+    let challenge = line(mut c, until)?
+    if challenge != "DATA" && challenge != "DATA " { fail Error.Auth }
+    auth.clear()
+    auth.push_str("DATA\r\n")
+    write_all(mut c, auth, until)?
+    let ok = line(mut c, until)?
+    if !ok.starts_with("OK ") || ok.len != 35 { fail Error.Auth }
+    check_guid(ok[3..])?
+    if guid != "" && guid != ok[3..] { fail Error.Auth }
+    auth.clear()
+    auth.push_str("BEGIN\r\n")
+    write_all(mut c, auth, until)?
+}
+
+/// Build a call to the standard bus driver.
+pub fn driver(move member: str, move sig: str, move body: Vec<Value>) -> Message {
+    let bus = Proxy { destination: "org.freedesktop.DBus", path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus" }
+    bus.call(move member, move sig, move body)
+}
+
+/// Connect to a unix:path address and register with the bus.
+pub fn connect(addr: str, until: u64) -> Connection
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let (path, guid) = address(addr)?
+    let _ = remaining(until)?
+    let fd = try { std.os.unix_connect_nonblocking(path)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    register(move fd, guid, until)?
+}
+
+/// Adopt a connected Unix stream before authentication. An empty GUID
+/// accepts any server ID. Ownership transfers even if the handshake fails.
+pub fn register(move fd: std.os.Fd, guid: str, until: u64) -> Connection
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let c = attach(move fd)?
+    errdefer Connection.close(move c)
+    authenticate(mut c, guid, until)?
+    let hello = c.request(driver("Hello", "", []), until)?
+    if hello.kind != Kind.Return || hello.sig != "s" { fail Error.Auth }
+    let .Text(id) = hello.body[0] else { fail Error.Auth }
+    if !id.starts_with(":") || !valid_bus_name(id) { fail Error.Auth }
+    c.unique = id.clone()
+    move c
+}
+
+pub fn session(until: u64) -> Connection
+    needs { std.os.Libc, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let .Some(addr) = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") else { fail Error.Address }
+    connect(addr, until)?
+}
+
+pub fn Connection.claim(mut c: Connection, name: str, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if !valid_bus_name(name) || name.starts_with(":") { fail Error.Name }
+    let result = c.request(driver("RequestName", "su", [.Text(name.clone()), .U32(4)]), until)?
+    if result.kind != Kind.Return || result.sig != "u" { fail Error.Remote }
+    if !(result.body[0] is .U32(1) | .U32(4)) { fail Error.Remote }
+}
+
+/// Open the configured system bus or the conventional Linux socket.
+pub fn system(until: u64) -> Connection
+    needs { std.os.Libc, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let addr = std.sys.Env.var_non_empty("DBUS_SYSTEM_BUS_ADDRESS") ?? "unix:path=/run/dbus/system_bus_socket"
+    connect(addr, until)?
+}
+
+/// Install or remove a daemon match rule. Match rules are passed verbatim.
+/// Use a constant or escape dynamic values according to the D-Bus grammar.
+pub fn Connection.set_match(mut c: Connection, move rule: str, enabled: bool, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let method = if enabled { "AddMatch" } else { "RemoveMatch" }
+    let reply = c.request(driver(move method, "s", [.Text(move rule)]), until)?
+    if reply.kind != Kind.Return || reply.sig != "" { fail Error.Remote }
+}

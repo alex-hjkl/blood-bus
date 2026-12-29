@@ -1,0 +1,292 @@
+namespace bus
+
+test "address escapes and GUID syntax" {
+    let (path, guid) = address("unix:guid=0123456789abcdef0123456789abcdef,path=/tmp/a%20b%2Cc")?
+    assert path == "/tmp/a b,c"
+    assert guid.len == 32
+    let bad: Vec<str> = ["unix:path=/a%00", "unix:path=/a%", "unix:path=/a%xx", "unix:path=relative", "unix:path=/a,path=/b", "unix:abstract=/a", "unix:path=/a,guid=bad", "tcp:host=localhost"]
+    for s in bad { assert (try address(s)) is .Err(_) }
+}
+
+test "partial frame survives timeout and adjacent frames stay separate" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let data = encode(sample("s", [.Text("hello")]))?
+        std.sys.Net.send(b, data[..17])?
+        let timed = try { let _ = c.receive(std.sys.Clock.now() + 10_000_000)?; false } catch {
+            Error.Timeout => true, _ => ?,
+        }
+        assert timed
+        assert c.rx.len() == 17
+        std.sys.Net.send(b, data[17..])?
+        std.sys.Net.send(b, data)?
+        let until = std.sys.Clock.now() + 1_000_000_000
+        assert c.receive(until)?.body[0] is .Text("hello")
+        assert c.receive(until)?.serial == 7
+    }
+}
+
+test "expired write prevents further use" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let expired = try { let _ = c.send(driver("Hello", "", []), 0)?; false } catch {
+            Error.Timeout => true, _ => ?,
+        }
+        assert expired
+        assert c.broken
+    }
+}
+
+test "connection close produces EOF at peer" {
+    provide { std.sys.Host } {
+        for _i in 0..32 {
+            let (a, b) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move b)
+            let c = attach(move a)?
+            Connection.close(move c)
+            let data = std.bytes.Bytes.with_capacity(1)
+            assert std.sys.Net.recv_upto(b, mut data, 1)? == 0
+        }
+    }
+}
+
+test "request correlates serial while preserving other messages" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let other = sample("", [])
+        std.sys.Net.send(b, encode(other)?)?
+        let answer = sample("s", [.Text("yes")])
+        answer.reply = 1
+        answer.sender = "org.freedesktop.DBus"
+        std.sys.Net.send(b, encode(answer)?)?
+        let until = std.sys.Clock.now() + 1_000_000_000
+        let result = c.request(driver("Hello", "", []), until)?
+        assert result.reply == 1
+        assert c.receive(until)?.reply == 5
+        assert c.pending == 0
+    }
+}
+
+test "failed authentication releases attached socket" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let failed = try {
+            let c = attach(move a)?
+            defer Connection.close(move c)
+            std.sys.Net.send(b, "REJECTED EXTERNAL\r\n")?
+            authenticate(mut c, "", std.sys.Clock.now() + 1_000_000_000)?
+            false
+        } catch { Error.Auth => true, _ => ? }
+        assert failed
+        let data = std.bytes.Bytes.with_capacity(32)
+        assert std.sys.Net.recv_upto(b, mut data, 32)? == 16
+        assert std.sys.Net.recv_upto(b, mut data, 1)? == 0
+    }
+}
+
+test "partial header followed by EOF" {
+    provide { std.sys.Host } {
+        let c = short_peer()?
+        defer Connection.close(move c)
+        let closed = try { let _ = c.receive(std.sys.Clock.now() + 1_000_000_000)?; false } catch {
+            Error.Closed => true, _ => ?,
+        }
+        assert closed
+    }
+}
+
+priv fn short_peer() -> Connection needs { std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move b)
+    let c = attach(move a)?
+    errdefer Connection.close(move c)
+    std.sys.Net.send(b, "short")?
+    move c
+}
+
+test "handshake failure closes both poller and socket repeatedly" {
+    provide { std.sys.Host } {
+        let start = std.sys.Fs.list("/proc/self/fd")?.len()
+        for _i in 0..64 {
+            let (a, b) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move b)
+            let expired = try {
+                let c = register(move a, "", 0)?
+                Connection.close(move c)
+                false
+            } catch { Error.Timeout => true, _ => ? }
+            assert expired
+        }
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == start
+    }
+}
+
+test "queue overflow is terminal" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let bytes = encode(sample("", []))?
+        let batch: Vec<u8> = []
+        for _i in 0..65 { batch.push_bytes(bytes) }
+        std.sys.Net.send(b, batch)?
+        let full = try {
+            let _ = c.request(driver("Hello", "", []), std.sys.Clock.now() + 1_000_000_000)?
+            false
+        } catch { Error.Limit => true, _ => ? }
+        assert full
+        assert c.broken
+        assert c.queued.len() == 64
+    }
+}
+
+test "well formed unknown message type is skipped" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let unknown = encode(sample("", []))?
+        unknown[1] = 127
+        std.sys.Net.send(b, unknown)?
+        std.sys.Net.send(b, encode(sample("u", [.U32(10)]))?)?
+        let m = c.receive(std.sys.Clock.now() + 1_000_000_000)?
+        assert m.kind == Kind.Return
+        assert m.sig == "u"
+    }
+}
+
+test "NO_REPLY_EXPECTED suppresses reply but preserves signal" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let m = driver("Hello", "", [])
+        m.serial = 9
+        m.flags = 1
+        let event = Event { path: "/test", interface: "org.test.A", member: "Changed" }
+        let response = Response { reply: m.answer("", []), changed: .Some(event.signal("", [])) }
+        c.respond(m, move response, std.sys.Clock.now() + 1_000_000_000)?
+        assert c.next == 2
+        let data = std.bytes.Bytes.with_capacity(128)
+        let _ = std.sys.Net.recv_upto(b, mut data, 128)?
+        assert decode(data)?.kind == Kind.Signal
+    }
+}
+
+test "event loop reads never wait for the rest of a frame" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let bytes = encode(sample("u", [.U32(42)]))?
+        assert c.try_receive()? is .Pending
+        for i in 0..bytes.len() {
+            std.sys.Net.send(b, bytes[i..i+1])?
+            let step = c.try_receive()?
+            if i + 1 == bytes.len() {
+                let .Ready(m) = step else { fail Error.Type }
+                assert m.body[0] is .U32(42)
+            } else {
+                assert step is .Progress
+                assert c.try_receive()? is .Pending
+            }
+        }
+        assert c.try_receive()? is .Pending
+    }
+}
+
+test "well known calls pin the owner and ignore unrelated senders" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let (c, peer) = attached_pair(move a, move b)?
+        defer Connection.close(move peer)
+        defer Connection.close(move c)
+        let owner = sample("s", [.Text(":1.42")])
+        owner.reply = 1
+        owner.sender = "org.freedesktop.DBus"
+        std.sys.Net.send(peer.fd, encode(owner)?)?
+        let reply = sample("", [])
+        reply.reply = 2
+        reply.sender = ":1.43"
+        std.sys.Net.send(peer.fd, encode(reply)?)?
+        reply.sender = ":1.42"
+        std.sys.Net.send(peer.fd, encode(reply)?)?
+        let p = Proxy { destination: "org.test.A", path: "/test", interface: "org.test.A" }
+        let until = std.sys.Clock.now() + 1_000_000_000
+        assert c.request(p.call("Play", "", []), until)?.sender == ":1.42"
+        assert c.receive(until)?.sender == ":1.43"
+        assert peer.receive(until)?.member == "GetNameOwner"
+        assert peer.receive(until)?.destination == ":1.42"
+    }
+}
+
+priv fn attached_pair(move a: std.os.Fd, move b: std.os.Fd) -> (Connection, Connection)
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let c = try { attach(move a)? } catch {
+        e => { std.sys.Net.close_quiet(move b); fail e },
+    }
+    errdefer Connection.close(move c)
+    let peer = attach(move b)?
+    (move c, move peer)
+}
+
+test "activation retries owner lookup unless NO_AUTO_START is set" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let (c, peer) = attached_pair(move a, move b)?
+        defer Connection.close(move c)
+        defer Connection.close(move peer)
+        let until = std.sys.Clock.now() + 1_000_000_000
+        let p = Proxy { destination: "org.test.A", path: "/test", interface: "org.test.A" }
+        let missing = Message { kind: .Fault, error: "org.freedesktop.DBus.Error.NameHasNoOwner",
+            sender: "org.freedesktop.DBus", reply: 1 }
+        let _ = peer.send(missing.clone(), until)?
+        let no_start = p.call("Play", "", [])
+        no_start.flags = 2
+        assert c.request(move no_start, until)?.kind == Kind.Fault
+        assert peer.receive(until)?.member == "GetNameOwner"
+        missing.reply = 2
+        let _ = peer.send(move missing, until)?
+        let _ = peer.send(Message { kind: .Return, sender: "org.freedesktop.DBus", reply: 3, sig: "u", body: [.U32(1)] }, until)?
+        let _ = peer.send(Message { kind: .Return, sender: "org.freedesktop.DBus", reply: 4, sig: "s", body: [.Text(":1.9")] }, until)?
+        let _ = peer.send(Message { kind: .Return, sender: ":1.9", reply: 5 }, until)?
+        assert c.request(p.call("Play", "", []), until)?.sender == ":1.9"
+        assert peer.receive(until)?.member == "GetNameOwner"
+        assert peer.receive(until)?.member == "StartServiceByName"
+        assert peer.receive(until)?.member == "GetNameOwner"
+        assert peer.receive(until)?.destination == ":1.9"
+    }
+}
+
+test "respond rejects mismatched destinations and invalid reply kinds" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let m = driver("Hello", "", [])
+        m.sender = ":1.4"
+        m.serial = 9
+        for i in 0..2 {
+            let response = m.success()
+            if i == 0 { response.reply.destination = ":1.5" } else { response.reply.kind = .Call }
+            let rejected = try { c.respond(m, move response, 0)?; false } catch { Error.Type => true, _ => ? }
+            assert rejected
+        }
+        assert c.next == 1
+    }
+}

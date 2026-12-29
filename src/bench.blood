@@ -1,0 +1,50 @@
+namespace bus.bench
+
+priv fn metadata() -> bus.Message {
+    let event = bus.Event { path: "/org/mpris/MediaPlayer2", interface: "org.freedesktop.DBus.Properties", member: "PropertiesChanged" }
+    let m = event.signal("sa{sv}as", [
+            .Text("org.mpris.MediaPlayer2.Player"),
+            .Array([bus.property("Metadata", "a{sv}", .Array([
+                bus.property("xesam:title", "s", .Text("Night Bus")),
+                bus.property("xesam:artist", "as", .Array([.Text("Blood")])),
+                bus.property("mpris:length", "x", .I64(180000000))
+            ]))]), .Array([])
+        ])
+    m.serial = 1
+    move m
+}
+
+pub fn bench_encode_metadata(mut b: std.perf.Bencher) -> u64 {
+    let m = metadata()
+    let sum: u64 = 0
+    while b.step() {
+        let data = bus.encode(m) ?? []
+        assert data.len() > 0
+        sum += data.len()
+    }
+    sum
+}
+
+pub fn bench_decode_metadata(mut b: std.perf.Bencher) -> u64 {
+    let data = bus.encode(metadata()) ?? []
+    let sum: u64 = 0
+    while b.step() {
+        match (try bus.decode(data)) {
+            .Ok(m) => sum += m.body.len(),
+            .Err(_) => assert false,
+        }
+    }
+    sum
+}
+
+pub fn bench_list_names(mut b: std.perf.Bencher) -> u64 {
+    let m = bus.driver("ListNames", "", [])
+    m.serial = 1
+    let sum: u64 = 0
+    while b.step() {
+        let data = bus.encode(m) ?? []
+        assert data.len() > 0
+        sum += data.len()
+    }
+    sum
+}

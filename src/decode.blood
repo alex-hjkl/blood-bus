@@ -1,0 +1,100 @@
+namespace bus
+
+@derive(Copy)
+priv struct Cursor {
+    pos: u64 = 0, end: u64, big: bool, left: u64 = MAX_VALUES
+}
+
+priv fn take(mut r: Cursor, n: u64) -> u64 fails { Error } {
+    if n > r.end - r.pos { fail Error.Truncated }
+    let p = r.pos
+    r.pos += n
+    p
+}
+
+priv fn align(d: [u8], mut r: Cursor, n: u64) fails { Error } {
+    while r.pos % n != 0 {
+        if d[take(mut r, 1)?] != 0 { fail Error.Padding }
+    }
+}
+
+priv fn number(d: [u8], mut r: Cursor, n: u64) -> u64 fails { Error } {
+    let p = take(mut r, n)?
+    let x: u64 = 0
+    for j in 0..n {
+        let k = if r.big { j } else { n - 1 - j }
+        x = (x << 8) | d[p + k].to_u64()
+    }
+    x
+}
+
+priv fn get_text(d: [u8], mut r: Cursor, c: u8) -> str fails { Error } {
+    let n = number(d, mut r, if c == 'g' { 1 } else { 4 })?
+    let p = take(mut r, n + 1)?
+    if d[p + n] != 0 || std.bytes.find_byte(d, p, p + n, 0) != p + n { fail Error.Text }
+    let s = try { std.bytes.to_str(d[p..p+n])? } catch { std.Malformed { .. } => fail Error.Text }
+    if c == 'g' { signature(s)? }
+    if c == 'o' && !valid_path(s) { fail Error.Name }
+    move s
+}
+
+priv fn get_fields(d: [u8], mut r: Cursor, s: str, start: u64, end: u64, depth: u64) -> Vec<Value> fails { Error } {
+    let fields: Vec<Value> = []
+    let i = start
+    while i < end {
+        fields.push(get(d, mut r, s, i, depth)?)
+        i = end_type(s, i, 0, 0, false)?
+    }
+    move fields
+}
+
+priv fn get(d: [u8], mut r: Cursor, s: str, i: u64, depth: u64) -> Value fails { Error } {
+    charge(mut r.left, depth, s.byte(i))?
+    let c = s.byte(i)
+    align(d, mut r, alignment(c))?
+    match c {
+        'y' => .Byte(d[take(mut r, 1)?]),
+        'b' => {
+            let b = number(d, mut r, 4)?
+            if b > 1 { fail Error.Type }
+            .Bool(b == 1)
+        },
+        'n' => .I16(number(d, mut r, 2)?.to_i16()),
+        'q' => .U16(number(d, mut r, 2)?.to_u16()),
+        'i' => .I32(number(d, mut r, 4)?.to_i32()),
+        'u' => .U32(number(d, mut r, 4)?.to_u32()),
+        'x' => .I64(number(d, mut r, 8)?.to_i64()),
+        't' => .U64(number(d, mut r, 8)?),
+        'd' => .Double(std.f64.from_bits(number(d, mut r, 8)?)),
+        's' => .Text(get_text(d, mut r, c)?),
+        'o' => .Path(get_text(d, mut r, c)?),
+        'g' => .Sig(get_text(d, mut r, c)?),
+        'v' => {
+            let sig = get_text(d, mut r, 'g')?
+            single(sig)?
+            let v = get(d, mut r, sig, 0, depth + 1)?
+            variant(move sig, move v)
+        },
+        'a' => {
+            let n = number(d, mut r, 4)?
+            let elem = s.byte(i + 1)
+            align(d, mut r, alignment(elem))?
+            if n > r.end - r.pos { fail Error.Truncated }
+            if elem == 'y' {
+                let p = take(mut r, n)?
+                return .Bytes(d[p..p+n].to_vec())
+            }
+            let outer = r.end
+            r.end = r.pos + n
+            let xs: Vec<Value> = []
+            while r.pos < r.end { xs.push(get(d, mut r, s, i + 1, depth + 1)?) }
+            r.end = outer
+            .Array(move xs)
+        },
+        '(' | '{' => {
+            let end = end_type(s, i, 0, 0, true)?
+            .Record(get_fields(d, mut r, s, i + 1, end - 1, depth + 1)?)
+        },
+        _ => fail Error.Unsupported,
+    }
+}

@@ -1,0 +1,156 @@
+namespace bus
+
+pub const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+priv const UNKNOWN: str = "org.freedesktop.DBus.Error.UnknownMethod"
+priv const INVALID: str = "org.freedesktop.DBus.Error.InvalidArgs"
+
+priv struct Property {
+    iface: str, name: str, sig: str, writable: bool, value: Value, cost: Cost
+}
+
+/// Property table for one object. Applications dispatch their own methods
+/// and can inspect or reject Set calls before passing them to handle.
+pub struct Object {
+    priv used: Cost = Cost { bytes: 0, nodes: 0 },
+    priv path: str, priv methods: Vec<Method> = [], priv props: Vec<Property> = []
+}
+
+pub fn Object.new(move path: str) -> Object fails { Error } {
+    if !valid_path(path) { fail Error.Name }
+    Object { path, methods: standard_methods() }
+}
+
+// Reserve room for the standard reply/signal envelopes, the object path
+// and sender. Budget the worst case alignment of each dictionary entry.
+@derive(Copy)
+priv struct Cost { bytes: u64, nodes: u64 }
+
+priv fn measure(name: str, sig: str, v: Value) -> Cost fails { Error } {
+    single(sig)?
+    let bytes: Vec<u8> = []
+    let left = MAX_VALUES
+    // PropertiesChanged nests the value in array, dict entry and variant.
+    put(mut bytes, sig, 0, v, 3, mut left)?
+    Cost { bytes: bytes.len() + name.len + sig.len + 32, nodes: MAX_VALUES - left + 3 }
+}
+
+priv fn budget(path: str, used: Cost, old: Cost, new: Cost) -> Cost fails { Error } {
+    let bytes = used.bytes - old.bytes + new.bytes
+    let nodes = used.nodes - old.nodes + new.nodes
+    if bytes + path.len + 2048 > MAX_FRAME || nodes + 3 > MAX_VALUES { fail Error.Limit }
+    Cost { bytes, nodes }
+}
+
+pub fn Object.define(mut obj: Object, move iface: str, move name: str, move sig: str, writable: bool, move value: Value) fails { Error } {
+    if builtin(iface) || !valid_interface(iface) || !valid_member(name) { fail Error.Name }
+    for p in obj.props {
+        if p.iface == iface && p.name == name { fail Error.Name }
+    }
+    let cost = measure(name, sig, value)?
+    obj.used = budget(obj.path, obj.used, Cost { bytes: 0, nodes: 0 }, cost)?
+    obj.props.push(Property { iface, name, sig, writable, value, cost })
+}
+
+pub fn Object.read(obj: Object, iface: str, name: str) -> view Value from { obj } fails { Error } {
+    for p in obj.props {
+        if p.iface == iface && p.name == name { return p.value }
+    }
+    fail Error.Name
+}
+
+/// Update a local property (including externally read-only properties).
+/// Return the notification to send after applying the change.
+pub fn Object.update(mut obj: Object, iface: str, name: str, move value: Value) -> Message fails { Error } {
+    for p in mut obj.props {
+        if p.iface == iface && p.name == name {
+            let cost = measure(name, p.sig, value)?
+            obj.used = budget(obj.path, obj.used, p.cost, cost)?
+            p.cost = cost
+            let entry = property(name.clone(), p.sig.clone(), value.clone())
+            p.value = move value
+            let event = Event { path: obj.path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged" }
+            return event.signal("sa{sv}as",
+                [.Text(iface.clone()), .Array([move entry]), .Array([])])
+        }
+    }
+    fail Error.Name
+}
+
+/// Reply and optional PropertiesChanged signal. Use Connection.respond to
+/// honor NO_REPLY_EXPECTED while still sending the signal.
+pub struct Response { reply: Message, changed: Option<Message> = .None }
+
+pub fn Message.failure(m: Message, name: str) -> Response {
+    Response { reply: m.reject(name.clone(), name.clone()) }
+}
+
+pub fn Message.success(m: Message) -> Response {
+    Response { reply: m.answer("", []) }
+}
+
+/// Handle the standard property methods for this path. Unknown calls get
+/// protocol errors. Pass only method calls here.
+pub fn Object.handle(mut obj: Object, m: Message) -> Response fails { Error } {
+    if m.kind != Kind.Call { fail Error.Type }
+    if m.path != obj.path { return m.failure("org.freedesktop.DBus.Error.UnknownObject") }
+    if !builtin(m.interface) { return m.failure(UNKNOWN) }
+    for spec in obj.methods {
+        if spec.interface != m.interface || spec.member != m.member { continue }
+        // Built-in inputs consist of single-letter types only.
+        if m.sig != spec.input || m.body.len() != spec.input.len { return m.failure(INVALID) }
+        if m.interface == PEER { return m.success() }
+        if m.interface == INTRO { return Response { reply: m.answer("s", [.Text(obj.xml()?)]) } }
+        return handle_properties(mut obj, m)?
+    }
+    m.failure(UNKNOWN)
+}
+
+priv fn handle_properties(mut obj: Object, m: Message) -> Response fails { Error } {
+    let .Text(iface) = m.body[0] else { return m.failure(INVALID) }
+    let found = iface == ""
+    for spec in obj.methods {
+        if spec.interface == iface { found = true; break }
+    }
+    // With no interface, resolve duplicate names in registration order.
+    let seen = Set.new<str>()
+    let entries: Vec<Value> = []
+    for p in obj.props {
+        if iface != "" && p.iface != iface { continue }
+        found = true
+        if m.member == "GetAll" {
+            if iface == "" {
+                if seen.contains(p.name) { continue }
+                seen.insert(p.name.clone())
+            }
+            entries.push(property(p.name.clone(), p.sig.clone(), p.value.clone()))
+            continue
+        }
+        let .Text(key) = m.body[1] else { return m.failure(INVALID) }
+        if p.name != key { continue }
+        if m.member == "Get" {
+            return Response { reply: m.answer("v", [variant(p.sig.clone(), p.value.clone())]) }
+        }
+        if !p.writable { return m.failure("org.freedesktop.DBus.Error.PropertyReadOnly") }
+        let .Variant { sig: inner_sig, inner } = m.body[2] else { return m.failure(INVALID) }
+        if inner.is_empty() || inner_sig != p.sig { return m.failure(INVALID) }
+        let target = p.iface.clone()
+        let changed = try { obj.update(target, key, inner.get())? } catch {
+            Error.Limit => return m.failure("org.freedesktop.DBus.Error.LimitsExceeded"),
+            Error.Type | Error.Signature | Error.Name | Error.Text => return m.failure(INVALID),
+            _ => ?,
+        }
+        return Response { reply: m.answer("", []), changed: .Some(move changed) }
+    }
+    if !found { return m.failure("org.freedesktop.DBus.Error.UnknownInterface") }
+    if m.member != "GetAll" { return m.failure("org.freedesktop.DBus.Error.UnknownProperty") }
+    Response { reply: m.answer("a{sv}", [.Array(move entries)]) }
+}
+
+pub fn Connection.respond(mut c: Connection, m: Message, move response: Response, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if m.kind != Kind.Call || response.reply.reply != m.serial { fail Error.Type }
+    if !(response.reply.kind is .Return | .Fault) || response.reply.destination != m.sender { fail Error.Type }
+    if response.changed is .Some(event) && event.kind != Kind.Signal { fail Error.Type }
+    if (m.flags & 1) == 0 { let _ = c.send(move response.reply, until)? }
+    if move response.changed is .Some(change) { let _ = c.send(move change, until)? }
+}

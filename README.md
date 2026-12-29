@@ -1,0 +1,99 @@
+# blood-bus
+
+A Linux D-Bus library in Blood. Import the package as `bus`. The library has no package dependencies, application runtime, custom FFI, background worker, or event loop. The standalone [package manifest](package.blood) pins [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26).
+
+**Review status** — This is an initial implementation for local desktop buses. It has not had an independent audit. Blood's own [release README](https://github.com/anomalyco/blood/blob/v0.0.26/README.md) describes the compiler as pre-alpha and notes gaps in ownership checking. See the [support matrix and limits](PROTOCOL.md) and [local verification record](VERIFICATION.md) before deploying.
+
+## Build and verify
+
+On Linux x86-64, use a recent Clang and its matching compiler-rt. The following packages are for Ubuntu 24.04. Only the test suite uses playerctl, D-Bus tools, Python and GLib.
+
+```sh
+sudo apt-get install build-essential git curl clang-18 libclang-rt-18-dev lld-18 \
+    dbus dbus-daemon libglib2.0-bin systemd playerctl python3-dbus python3-gi
+scripts/toolchain.sh
+export PATH="$PWD/.tools:$PATH" BLOOD_CC=clang-18
+BLOOD_NO_VERDICT_CACHE=1 make verify
+```
+
+The installer verifies the release archive's SHA-256. If Blood 0.0.26 is already on PATH, skip the installer. On other architectures, install the matching official distribution. Only Linux x86-64 has been exercised here.
+
+| Command | Coverage |
+| --- | --- |
+| `make consumer` | Lock a local Git snapshot and build the README client as a separate application |
+| `make check` | Compiler checks including ownership, effects, capabilities and lint |
+| `make test` | Development and optimized tests |
+| `make safety` | Both guard directions, ASan, UBSan and TSan |
+| `make fuzz FUZZ=10000` | Blood VM search per tape target. Replay failures with `blood test --replay TOKEN` |
+| `make examples` | Build all five programs under `bin/` |
+| `make interop` | Build and test using a fresh `dbus-run-session` with a 30-second outer timeout |
+| `make bench` | Optimized statistical codec benchmarks |
+| `make verify` | All of the above |
+
+The library stays a standalone package so the compiler pin lives in its manifest. Blood disallows pins on workspace members. [The example builder](scripts/examples.sh) copies the sources into a temporary workspace, moves the pin to that workspace's root, then builds a separate consumer. It removes the workspace on exit. Use `scripts/examples.sh --dev && scripts/interop.sh` for dev interoperability.
+
+## Calling a service
+
+Use a dependency named `bus`, granting `[.Net, .Clock, .Env]` and `allow_ffi: true` as in [the example manifest](examples/package.blood). The local path form requires a workspace. For a Git dependency use a pinned revision and run `blood pkg lock`. Put host services at the application boundary. Blood requires the empty `ffi: .Some { value: Ffi {} }` declaration for the standard `std.os.Libc` service used by its nonblocking Unix dialer. The package declares no foreign symbols, native libraries or C sources.
+
+```blood
+namespace app
+
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let until = std.sys.Clock.now() + 5_000_000_000
+        let c = bus.session(until)?
+        defer bus.Connection.close(move c)
+        let proxy = bus.Proxy {
+            destination: "org.mpris.MediaPlayer2.blood",
+            path: "/org/mpris/MediaPlayer2",
+            interface: "org.mpris.MediaPlayer2.Player"
+        }
+        let result = c.request(proxy.call("Play", "", []), until)?
+        if result.kind == bus.Kind.Fault { fail bus.Error.Remote }
+    }
+}
+```
+
+- `session` reads `DBUS_SESSION_BUS_ADDRESS`. `system` reads `DBUS_SYSTEM_BUS_ADDRESS` with a default of `unix:path=/run/dbus/system_bus_socket`. `connect` takes an explicit address. `register` consumes an already connected, unauthenticated Unix stream.
+- Use absolute deadlines from `std.sys.Clock.now()` in nanoseconds. A deadline spans every transfer in the operation. The initial dial fails promptly with an I/O error if the Unix listener backlog is full. A read timeout retains partial bytes. Reconnect after write failure, decoding failure, queue overflow or disconnect. A timeout does not cancel a remote operation. Avoid blind retries of side effects.
+- `request` returns the complete reply. Inspect `kind`, `error`, `sig` and `body`. A remote error is a `Kind.Fault` message. Protocol failures raise `bus.Error`, system failures raise `std.sys.IoError`. For well-known services, `request` first resolves and pins the owner. This adds a driver round trip and can return a lookup or activation error before the method is sent. Pass a known unique destination to skip resolution. The convenience operations `claim` and `set_match` map unsuccessful driver replies to `Error.Remote`.
+- Use `proxy.get("Volume")`, `proxy.get_all()` and `proxy.set("Volume", "d", .Double(0.5))` to build property calls. `bus.driver` builds standard daemon calls. `set_match` adds or removes a literal match rule. Validate the received sender, path, interface, member and signature for your application.
+- For interleaved calls and services, use `send` and `receive`. Match the returned serial against `reply` on returns and errors. The synchronous `request` queues unrelated traffic, so it cannot service a reentrant callback while waiting. A single owner must drive each connection. A borrowed socket is available through `socket()`. Use `try_receive()` until `.Pending` before waiting for readability. Process `.Ready(m)` and retry on `.Progress`, yielding to other work as needed. Each step attempts at most one nonblocking read. Sends can wait for writability. The pure codec is available for applications supplying their own transport.
+
+## Exporting an object
+
+1. Claim a name with `c.claim(name, until)?`. The helper requests immediate ownership without queuing.
+2. Create `bus.Object.new(path)?`. Use `define` for properties and `method` for typed input/output declarations. A property has one complete signature and a writable flag. `update` allows local changes to read-only properties and returns a signal to send.
+3. For each incoming call, select the object by path and apply your authorization and domain checks. Pass the call to `route`. A `.Some(response)` contains the standard result or error. `.None` selects a declared application method with a matching input signature. Implement that method and return `m.success()`, `m.failure(name)`, or `bus.Response { reply: m.answer(sig, values) }`.
+4. Send with `c.respond(m, move response, deadline)?`. This honors the no-reply flag and sends pending property notifications. A property change commits before network delivery. For custom signals, construct a `bus.Event`, call `.signal(sig, values)`, then `send`.
+
+The application owns the object registry, access decisions, method behavior and output types. Never treat a claimed name or a match rule as authorization. See [the server example](examples/mpris.blood) and [property tests](src/object_tests.blood).
+
+## Examples
+
+| Program | What it exercises |
+| --- | --- |
+| [list](examples/list.blood) | Driver calls and an array reply |
+| [mpris](examples/mpris.blood) | In-memory media controls, metadata, writable volume, introspection and Quit. No audio backend or advancing playback clock |
+| [control](examples/control.blood) | Property writes, reads, subscription and removal against the MPRIS example |
+| [notify](examples/notify.blood) | Desktop Notifications Notify with typed hints |
+| [tray](examples/tray.blood) | A one-shot KDE StatusNotifierItem with a pixmap, tooltip and Activate. Requires a watcher |
+
+Try the player without touching the desktop session.
+
+```sh
+make examples
+dbus-run-session -- bash -ec '
+  bin/mpris & pid=$!
+  gdbus wait --session --timeout 5 org.mpris.MediaPlayer2.blood
+  playerctl -p blood play
+  playerctl -p blood status
+  playerctl -p blood metadata
+  bin/control
+  busctl --user call org.mpris.MediaPlayer2.blood /org/mpris/MediaPlayer2 org.mpris.MediaPlayer2 Quit
+  wait "$pid"
+'
+```
+
+[The interoperability script](scripts/interop.sh) also checks access errors, changes observed by an independent signal monitor, and interoperability with test-only dbus-python services. The tray and notification fixtures do not verify a particular desktop shell.

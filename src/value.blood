@@ -1,0 +1,98 @@
+namespace bus
+
+/// Byte arrays use Bytes. Other arrays use Array, with Record for both
+/// structs and dictionary entries. The enclosing signature types empty arrays.
+pub enum Value {
+    Byte(u8), Bool(bool), I16(i16), U16(u16), I32(i32), U32(u32),
+    I64(i64), U64(u64), Double(f64), Text(str), Path(str), Sig(str),
+    Bytes(Vec<u8>), Array(Vec<Value>), Record(Vec<Value>),
+    Variant { sig: str, inner: Box<Value> }
+}
+
+pub fn variant(move sig: str, move value: Value) -> Value {
+    .Variant { sig, inner: Box.new(move value) }
+}
+
+/// Construct an entry for a{sv}.
+pub fn property(move key: str, move sig: str, move value: Value) -> Value {
+    .Record([.Text(move key), variant(move sig, move value)])
+}
+
+pub const MAX_FRAME: u64 = 8_388_608
+pub const MAX_VALUES: u64 = 65_536
+
+priv fn charge(mut left: u64, depth: u64, code: u8) fails { Error } {
+    if left == 0 || depth > 64 || (depth == 64 && !basic(code)) { fail Error.Limit }
+    left -= 1
+}
+
+priv fn pad(mut out: Vec<u8>, n: u64) {
+    while out.len() % n != 0 { out.push(0) }
+}
+
+priv fn put_text(mut out: Vec<u8>, s: str, c: u8) fails { Error } {
+    if s.len > MAX_FRAME || out.len() + s.len > MAX_FRAME { fail Error.Limit }
+    if std.bytes.find_byte(s, 0, s.len, 0) != s.len { fail Error.Text }
+    if c == 'g' {
+        signature(s)?
+        out.push(s.len.to_u8())
+    } else {
+        if c == 'o' && !valid_path(s) { fail Error.Name }
+        out.push_u32_le(s.len.to_u32())
+    }
+    out.push_bytes(s)
+    out.push(0)
+}
+
+priv fn put_fields(mut out: Vec<u8>, sig: str, start: u64, end: u64, fields: Vec<Value>, depth: u64, mut left: u64) fails { Error } {
+    let i = start
+    for v in fields {
+        if i >= end { fail Error.Type }
+        put(mut out, sig, i, v, depth, mut left)?
+        i = end_type(sig, i, 0, 0, false)?
+    }
+    if i != end { fail Error.Type }
+}
+
+priv fn put(mut out: Vec<u8>, s: str, i: u64, v: Value, depth: u64, mut left: u64) fails { Error } {
+    charge(mut left, depth, s.byte(i))?
+    if out.len() > MAX_FRAME { fail Error.Limit }
+    let c = s.byte(i)
+    pad(mut out, alignment(c))
+    match (c, v) {
+        ('y', .Byte(x)) => out.push(x),
+        ('b', .Bool(x)) => out.push_u32_le(if x { 1 } else { 0 }),
+        ('n', .I16(x)) => out.push_u16_le(x.to_u16()),
+        ('q', .U16(x)) => out.push_u16_le(x),
+        ('i', .I32(x)) => out.push_u32_le(x.to_u32()),
+        ('u', .U32(x)) => out.push_u32_le(x),
+        ('x', .I64(x)) => out.push_u64_le(x.to_u64()),
+        ('t', .U64(x)) => out.push_u64_le(x),
+        ('d', .Double(x)) => out.push_u64_le(x.to_bits()),
+        ('s', .Text(x)) | ('o', .Path(x)) | ('g', .Sig(x)) => put_text(mut out, x, c)?,
+        ('v', .Variant { sig, inner }) => {
+            if inner.is_empty() { fail Error.Type }
+            single(sig)?
+            put_text(mut out, sig, 'g')?
+            put(mut out, sig, 0, inner.view(), depth + 1, mut left)?
+        },
+        ('a', .Bytes(xs)) if s.byte(i + 1) == 'y' => {
+            if xs.len() > MAX_FRAME || out.len() + 4 + xs.len() > MAX_FRAME { fail Error.Limit }
+            out.push_u32_le(xs.len().to_u32())
+            out.push_bytes(xs)
+        },
+        ('a', .Array(xs)) if s.byte(i + 1) != 'y' => {
+            let at = out.len()
+            out.push_u32_le(0)
+            pad(mut out, alignment(s.byte(i + 1)))
+            let start = out.len()
+            for item in xs { put(mut out, s, i + 1, item, depth + 1, mut left)? }
+            out.put_u32_le(at, (out.len() - start).to_u32())
+        },
+        ('(', .Record(xs)) | ('{', .Record(xs)) => {
+            let end = end_type(s, i, 0, 0, true)?
+            put_fields(mut out, s, i + 1, end - 1, xs, depth + 1, mut left)?
+        },
+        _ => fail Error.Type,
+    }
+}
