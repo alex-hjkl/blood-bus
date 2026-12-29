@@ -1,0 +1,15 @@
+namespace demo.network
+
+pub fn main() fails { bus.Error, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let .Some(addr) = std.sys.Env.var("TEST_ADDRESS") else { fail bus.Error.Address }
+        let .Some(dir) = std.sys.Env.var("TEST_KEYRING") else { fail bus.Error.Address }
+        let t = bus.Tcp { address: std.sys.SocketAddr.parse(addr)?, username: "test", keyring_dir: dir }
+        if std.sys.Env.var("TEST_NONCE") is .Some(_) {
+            t.nonce = .Some([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15])
+        }
+        let c = t.connect(bus.Limits {}, std.sys.Clock.now() + 3_000_000_000)?
+        defer bus.Connection.close(move c)
+        if c.unique_name() != ":1.37" { fail bus.Error.Remote }
+    }
+}

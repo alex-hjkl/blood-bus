@@ -86,3 +86,51 @@ test "declared outputs drive application replies" {
     let bad = o.answer(m, [.Bool(true)])?
     assert (try bad.reply.frame(9)) is .Err(.Mismatch { .. })
 }
+
+test "managed tree snapshots changes and metadata" {
+    let tree = Manager.new("/root")?
+    let o = Object.new("/root/one")?
+    o.define("org.test.A", "Count", "u", true, .U32(4))?
+    o.signal(Signal { interface: "org.test.A", member: "Changed", sig: "as" })?
+    o.annotate("org.test.A", "org.test.Info", "demo")?
+    o.annotate_member("org.test.A", .Property("Count"), "org.test.Info", "'/><&")?
+    assert o.xml()?.contains("&apos;/&gt;&lt;&amp;")
+    assert (try o.annotate("org.test.A", "org.test.Bad", "\n")) is .Err(.Text)
+    o.machine_id("0123456789abcdef0123456789abcdef")?
+    let xml = o.xml()?
+    assert xml.contains("<signal name='Changed'>") && xml.contains("value='demo'")
+    let added = tree.add(move o)?
+    assert decode(added.frame(1)?)?.sig == "oa{sa{sv}}"
+    assert tree.root.xml()?.contains("<node name='one'/>")
+    assert (try tree.add(Object.new("/root2/a")?)) is .Err(.Name)
+    let _ = tree.add(Object.new("/root/one/two")?)?
+    assert (try tree.remove("/root/one")) is .Err(.Name)
+    let p = Proxy { destination: "org.test.A", path: "/root", interface: OBJECT_MANAGER.clone() }
+    let m = p.managed().msg
+    m.serial = 9
+    let .Some(reply) = tree.route(m)? else { fail Error.Type }
+    let frame = decode(reply.reply.frame(2)?)?
+    let .Array(items) = frame.body[0] else { fail Error.Type }
+    assert frame.sig == SNAPSHOT && items.len() == 2
+    m.path = "/root/one"
+    m.interface = PEER.clone()
+    m.member = "GetMachineId"
+    let .Some(id) = tree.route(m)? else { fail Error.Type }
+    assert id.reply.msg.body[0] is .Text("0123456789abcdef0123456789abcdef")
+    let _ = tree.remove("/root/one/two")?
+    assert tree.remove("/root/one")?.msg.sig == "oas"
+    assert !tree.root.xml()?.contains("name='one'")
+}
+
+test "typed binding checks both sides of a method" {
+    let b = bind<str, Empty>("org.test.A", "SetTitle")?
+    let o = Object.new("/test")?
+    b.declare(mut o)?
+    let p = Proxy { destination: "org.test.A", path: "/test", interface: "org.test.A" }
+    let call = decode(b.call(p, "hello")?.frame(12)?)?
+    assert o.route(call)? is .None
+    assert b.input(call)? == "hello"
+    let reply = decode(b.answer(call, Empty {})?.reply.frame(5)?)?
+    let _ = b.result(reply)?
+    assert (try b.input(reply)) is .Err(.Type)
+}

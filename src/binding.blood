@@ -1,0 +1,66 @@
+namespace bus
+
+/// Map an application type to an entire D-Bus argument list. Implement
+/// this trait on local records for multi-argument and container signatures.
+pub trait Body {
+    fn wire_type(witness: Option<Self>) -> str;
+    fn pack(move value: Self) -> Vec<Value>;
+    fn unpack(values: [Value]) -> Self fails { Error };
+}
+
+@derive(Copy)
+pub struct Empty {}
+impl Body for Empty {
+    fn wire_type(witness: Option<Self>) -> str { "" }
+    fn pack(move value: Self) -> Vec<Value> { [] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 0 { fail Error.Type }
+        Empty {}
+    }
+}
+
+pub struct Binding<I, O> { priv spec: Method }
+
+pub fn bind<I: Body, O: Body>(move interface: str, move member: str) -> Binding<I, O> fails { Error } {
+    if !valid_interface(interface) || !valid_member(member) { fail Error.Name }
+    let input = Body.wire_type(Option.None<I>)
+    let output = Body.wire_type(Option.None<O>)
+    signature(input)?
+    signature(output)?
+    Binding { spec: Method { interface, member, input, output } }
+}
+
+pub fn Binding.declare<I: Body, O: Body>(b: Binding<I, O>, mut o: Object) fails { Error } {
+    o.method(b.spec.clone())?
+}
+
+pub fn Binding.call<I: Body, O: Body>(b: Binding<I, O>, p: Proxy, move input: I) -> Outgoing fails { Error } {
+    if b.spec.interface != p.interface { fail Error.Name }
+    p.call_typed(b.spec.member.clone(), b.spec.input.clone(), Body.pack(move input))
+}
+
+pub fn Binding.result<I: Body, O: Body>(b: Binding<I, O>, m: Message) -> O fails { Error } {
+    m.check()?
+    if m.sig != b.spec.output { fail Error.Type }
+    Body.unpack(m.body())?
+}
+
+pub fn Binding.input<I: Body, O: Body>(b: Binding<I, O>, m: Message) -> I fails { Error } {
+    if m.kind != Kind.Call || m.interface != b.spec.interface || m.member != b.spec.member || m.sig != b.spec.input { fail Error.Type }
+    Body.unpack(m.body())?
+}
+
+pub fn Binding.answer<I: Body, O: Body>(b: Binding<I, O>, m: Message, move output: O) -> Response fails { Error } {
+    if m.kind != Kind.Call || m.interface != b.spec.interface || m.member != b.spec.member || m.sig != b.spec.input { fail Error.Type }
+    Response { reply: m.answer(b.spec.output.clone(), Body.pack(move output)) }
+}
+
+impl Body for str {
+    fn wire_type(witness: Option<Self>) -> str { "s" }
+    fn pack(move value: Self) -> Vec<Value> { [.Text(move value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .Text(text) = values[0] else { fail Error.Type }
+        text.clone()
+    }
+}

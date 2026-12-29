@@ -14,9 +14,9 @@ cat > "$work/app/package.blood" <<MANIFEST
 Package {
     name: "app"
     toolchain: "0.0.26"
-    caps: [.Net, .Clock, .Env]
+    caps: [.Net, .Clock, .Env, .Fs, .Random]
     ffi: .Some { value: Ffi {} }
-    deps: [Dep { name: "bus", allow_ffi: true, source: .Git { url: "file://$work/lib", rev: "$rev" }, caps: [.Net, .Clock, .Env] }]
+    deps: [Dep { name: "bus", allow_ffi: true, source: .Git { url: "file://$work/lib", rev: "$rev" }, caps: [.Net, .Clock, .Env, .Fs, .Random] }]
 }
 MANIFEST
 cd "$work/app"

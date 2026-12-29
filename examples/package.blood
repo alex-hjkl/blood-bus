@@ -1,6 +1,6 @@
 Package {
     name: "demo"
-    caps: [.Net, .Clock, .Env, .Stdio]
+    caps: [.Net, .Clock, .Env, .Fs, .Random, .Stdio]
     ffi: .Some { value: Ffi {} }
-    deps: [Dep { name: "bus", allow_ffi: true, source: .Path { path: ".." }, caps: [.Net, .Clock, .Env] }]
+    deps: [Dep { name: "bus", allow_ffi: true, source: .Path { path: ".." }, caps: [.Net, .Clock, .Env, .Fs, .Random] }]
 }

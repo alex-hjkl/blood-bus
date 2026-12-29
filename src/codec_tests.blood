@@ -250,3 +250,22 @@ test "remote failures preserve their error name and human message" {
         sig: "s", body: [.Text("read only")] }
     assert (try m.check()) is .Err(.Fault { name: "org.test.Denied", reason: "read only" })
 }
+
+test "configurable ceilings reject oversized lengths before allocation" {
+    let l = Limits { frame: PROTOCOL_FRAME }
+    let prefix: Vec<u8> = ['l', 1, 0, 1, 240, 255, 255, 7, 1, 0, 0, 0, 0, 0, 0, 0]
+    assert l.frame_size(prefix)? == PROTOCOL_FRAME
+    assert (try frame_size(prefix)) is .Err(.Limit(.Frame))
+    prefix[4] = 241
+    assert (try l.frame_size(prefix)) is .Err(.Limit(.Frame))
+    prefix[4] = 0
+    prefix[7] = 0
+    prefix[12] = 1
+    prefix[15] = 4
+    assert (try l.frame_size(prefix)) is .Err(.Limit(.Frame))
+    let small = Limits { frame: 32 }
+    assert (try small.encode(sample("s", [.Text("hello")]))) is .Err(.Limit(.Frame))
+    let bytes = encode(sample("ay", [.Bytes([])]))?
+    bytes[bytes.len()-1] = 5
+    assert (try l.decode(bytes)) is .Err(.Limit(.Array))
+}

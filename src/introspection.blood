@@ -46,32 +46,41 @@ priv fn add_interface(mut names: Vec<str>, name: str) {
     names.push(name.clone())
 }
 
-/// The only interpolated strings are validated identifiers and signatures.
-/// None of their grammars permits XML metacharacters.
+/// Identifiers and signatures are validated and annotation values are XML escaped.
 pub fn Object.xml(o: Object) -> str fails { Error } {
     let xml = "<node>"
-    let names: Vec<str> = []
-    for p in o.props { add_interface(mut names, p.iface) }
-    for m in o.methods { add_interface(mut names, m.interface) }
+    let names = interfaces(o)
     for name in names {
         xml.push("<interface name='$name'>")
+        annotations(o, mut xml, name, .Interface)
+        for event in o.signals {
+            if event.interface != name { continue }
+            xml.push("<signal name='${event.member}'>")
+            annotations(o, mut xml, name, .Signal(event.member.clone()))
+            arguments(mut xml, event.sig, "out")?
+            xml.push("</signal>")
+        }
         if name == PROPERTIES {
             xml.push("<signal name='PropertiesChanged'><arg type='s'/><arg type='a{sv}'/><arg type='as'/></signal>")
         }
         for p in o.props {
             if p.iface != name { continue }
             let access = if p.writable { "readwrite" } else { "read" }
-            xml.push("<property name='${p.name}' type='${p.sig}' access='$access'/>")
+            xml.push("<property name='${p.name}' type='${p.sig}' access='$access'>")
+            annotations(o, mut xml, name, .Property(p.name.clone()))
+            xml.push("</property>")
         }
         for m in o.methods {
             if m.interface != name { continue }
             xml.push("<method name='${m.member}'>")
+            annotations(o, mut xml, name, .Method(m.member.clone()))
             arguments(mut xml, m.input, "in")?
             arguments(mut xml, m.output, "out")?
             xml.push("</method>")
         }
         xml.push("</interface>")
     }
+    for child in o.children { xml.push("<node name='$child'/>") }
     xml.push("</node>")
     move xml
 }
@@ -106,4 +115,95 @@ pub fn Object.answer(o: Object, m: Message, move body: Vec<Value>) -> Response f
         }
     }
     fail Error.Name
+}
+
+pub struct Signal { interface: str, member: str, sig: str = "" }
+@derive(Eq)
+pub enum Target { Interface, Method(str), Signal(str), Property(str) }
+priv struct Annotation { interface: str, target: Target, name: str, value: str }
+
+priv fn annotations(o: Object, mut xml: str, interface: str, target: Target) {
+    for a in o.annotations {
+        if a.interface == interface && a.target == target {
+            xml.push("<annotation name='${a.name}' value='${a.value}'/>")
+        }
+    }
+}
+
+priv fn interfaces(o: Object) -> Vec<str> {
+    let names: Vec<str> = []
+    for p in o.props { add_interface(mut names, p.iface) }
+    for m in o.methods { add_interface(mut names, m.interface) }
+    for event in o.signals { add_interface(mut names, event.interface) }
+    move names
+}
+
+pub fn Object.signal(mut o: Object, move spec: Signal) fails { Error } {
+    if builtin(spec.interface) || !valid_interface(spec.interface) || !valid_member(spec.member) { fail Error.Name }
+    signature(spec.sig)?
+    for old in o.signals {
+        if old.interface == spec.interface && old.member == spec.member { fail Error.Name }
+    }
+    o.signals.push(move spec)
+}
+
+pub fn Object.child(mut o: Object, name: str) fails { Error } {
+    if !valid_path("/$name") || name == "" || name.contains("/") { fail Error.Name }
+    add_interface(mut o.children, name)
+}
+
+pub fn Object.annotate(mut o: Object, move interface: str, move name: str, move value: str) fails { Error } {
+    o.annotate_member(move interface, .Interface, move name, move value)?
+}
+
+priv fn declared(o: Object, iface: str, target: Target) -> bool {
+    match target {
+        .Interface => {
+            let names = interfaces(o)
+            for item in names { if item == iface { return true } }
+        },
+        .Method(key) => { for m in o.methods { if m.interface == iface && m.member == key { return true } } },
+        .Property(key) => { for p in o.props { if p.iface == iface && p.name == key { return true } } },
+        .Signal(key) => { for s in o.signals { if s.interface == iface && s.member == key { return true } } },
+    }
+    false
+}
+
+/// Add an annotation to an existing declaration. Values use printable ASCII.
+pub fn Object.annotate_member(mut o: Object, move interface: str, move target: Target, move name: str, move value: str) fails { Error } {
+    if !valid_interface(name) || !declared(o, interface, target) { fail Error.Name }
+    if value.len > 4096 { fail Error.Text }
+    for i in 0..value.len { if value.byte(i) < 32 || value.byte(i) > 126 { fail Error.Text } }
+    for a in o.annotations {
+        if a.interface == interface && a.target == target && a.name == name { fail Error.Name }
+    }
+    let escaped = std.text.replace(value, "&", "&amp;")
+    escaped = std.text.replace(escaped, "<", "&lt;")
+    escaped = std.text.replace(escaped, ">", "&gt;")
+    escaped = std.text.replace(escaped, "'", "&apos;")
+    o.annotations.push(Annotation { interface, target, name, value: move escaped })
+}
+
+/// Supply a trusted local machine ID without requiring filesystem access.
+pub fn Object.machine_id(mut o: Object, move id: str) fails { Error } {
+    check_guid(id)?
+    if o.machine == "" { o.methods.push(Method { interface: PEER.clone(), member: "GetMachineId", output: "s" }) }
+    o.machine = move id
+}
+
+/// Resolve the D-Bus machine ID, falling back to the systemd location.
+pub fn local_machine_id() -> str needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd = try { std.sys.Fs.open("/var/lib/dbus/machine-id", .ReadNonBlock)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => std.sys.Fs.open("/etc/machine-id", .ReadNonBlock)?,
+        _ => ?,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || (stat.len != 32 && stat.len != 33) { fail Error.Address }
+    let bytes = std.bytes.Bytes.with_capacity(stat.len)
+    if std.sys.Fs.read_at(fd, 0, stat.len, mut bytes)? != stat.len { fail Error.Address }
+    if stat.len == 33 && bytes.view_of()[32] != 10 { fail Error.Address }
+    let id = try { bytes.to_str_range(0, 32)? } catch { std.Malformed { .. } => fail Error.Address }
+    check_guid(id)?
+    move id
 }

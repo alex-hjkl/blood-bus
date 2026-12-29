@@ -1,0 +1,130 @@
+namespace bus
+
+priv struct Write { id: u32, bytes: std.bytes.Bytes, offset: u64 = 0 }
+priv struct PendingCall { id: u32, sender: str, until: u64, sent: bool = false }
+
+@derive(Copy, Eq)
+pub enum Flush { Empty, Pending, Progress, Expired(u32) }
+pub enum Dispatch { Reply(Message), Incoming(Message), Expired(u32), Progress, Pending }
+
+pub fn Connection.wants_write(c: Connection) -> bool { c.tx.len() != 0 }
+
+pub fn Connection.next_deadline(c: Connection) -> Option<u64> {
+    if c.calls.len() == 0 { return .None }
+    let earliest = c.calls[0].until
+    for call in c.calls { if call.until < earliest { earliest = call.until } }
+    .Some(earliest)
+}
+
+/// Queue an untracked message. Exhaustion is recoverable after flushing.
+pub fn Connection.queue(mut c: Connection, move out: Outgoing) -> u32 fails { Error } {
+    if c.broken { fail Error.Closed }
+    if c.next == 0 { fail Error.Limit(.Serials) }
+    if c.tx.len() >= c.limits.queue { fail Error.Limit(.Queue) }
+    let id = c.next
+    let bytes = c.limits.build(out, id)?
+    if bytes.len() > c.limits.queue_bytes - c.tx_bytes { fail Error.Limit(.Queue) }
+    c.tx_bytes += bytes.len()
+    c.tx.push(Write { id, bytes: std.bytes.Bytes.from_vec(move bytes) })
+    c.next = if id == std.u32.MAX { 0 } else { id + 1 }
+    id
+}
+
+/// Track a call to a pinned unique name or the bus driver.
+pub fn Connection.submit(mut c: Connection, move out: Outgoing, until: u64) -> u32 fails { Error } {
+    if out.msg.kind != Kind.Call || (out.msg.flags & 1) != 0 { fail Error.Type }
+    let sender = out.msg.destination.clone()
+    if !sender.starts_with(":") && sender != "org.freedesktop.DBus" { fail Error.Name }
+    if c.calls.len() >= c.limits.queue { fail Error.Limit(.Queue) }
+    let id = c.queue(move out)?
+    c.calls.push(PendingCall { id, sender, until })
+    id
+}
+
+priv fn drop_write(mut c: Connection, i: u64) fails { Error } {
+    let w = try { c.tx.remove(i)? } catch { std.NotFound {} => fail Error.Closed }
+    c.tx_bytes -= w.bytes.len()
+}
+
+/// Forget a call and discard an unsent frame. A started frame must finish.
+pub fn Connection.cancel(mut c: Connection, id: u32) -> bool fails { Error } {
+    for i in 0..c.calls.len() {
+        if c.calls[i].id != id { continue }
+        let _ = try { c.calls.remove(i)? } catch { std.NotFound {} => fail Error.Closed }
+        for j in 0..c.tx.len() {
+            if c.tx[j].id == id && c.tx[j].offset == 0 { drop_write(mut c, j)?; break }
+        }
+        return true
+    }
+    false
+}
+
+priv fn expire(mut c: Connection) -> Option<u32> needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    for i in 0..c.calls.len() {
+        if c.calls[i].until <= now {
+            let id = c.calls[i].id
+            let _ = c.cancel(id)?
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Attempt at most one socket write. Pending means wait for writability.
+pub fn Connection.flush(mut c: Connection) -> Flush
+    needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if c.broken { fail Error.Closed }
+    if expire(mut c)? is .Some(id) { return .Expired(id) }
+    if c.tx.len() == 0 { return .Empty }
+    let n = match (try std.sys.Net.send_from(c.fd, c.tx[0].bytes, c.tx[0].offset)) {
+        .Ok(0) => { c.broken = true; fail Error.Closed },
+        .Ok(n) => n,
+        .Err(e) if e.kind is .WouldBlock => return .Pending,
+        .Err(e) => { c.broken = true; fail e },
+    }
+    c.tx[0].offset += n
+    if c.tx[0].offset == c.tx[0].bytes.len() {
+        for call in mut c.calls { if call.id == c.tx[0].id { call.sent = true; break } }
+        drop_write(mut c, 0)?
+    }
+    .Progress
+}
+
+/// Use this as the sole reader while tracking calls. Late replies are Incoming.
+pub fn Connection.dispatch(mut c: Connection) -> Dispatch
+    needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    if c.broken { fail Error.Closed }
+    if expire(mut c)? is .Some(id) { return .Expired(id) }
+    let msg = match c.try_receive()? {
+        .Ready(m) => move m,
+        .Pending => return .Pending,
+        .Progress => return .Progress,
+    }
+    if msg.kind is .Return | .Fault {
+        for i in 0..c.calls.len() {
+            if c.calls[i].id != msg.reply || !c.calls[i].sent { continue }
+            if msg.sender == c.calls[i].sender || (msg.sender == "org.freedesktop.DBus" && msg.kind == Kind.Fault) {
+                let _ = c.cancel(msg.reply)?
+                return .Reply(move msg)
+            }
+        }
+    }
+    .Incoming(move msg)
+}
+
+/// Queue both parts or neither. Preserve notifications for no-reply calls.
+pub fn Connection.queue_response(mut c: Connection, m: Message, move response: Response) fails { Error } {
+    validate_response(m, response)?
+    let start = c.tx.len()
+    let serial = c.next
+    if (m.flags & 1) == 0 { let _ = c.queue(move response.reply)? }
+    if move response.changed is .Some(change) {
+        try { let _ = c.queue(move change)? } catch {
+            e => {
+                if c.tx.len() > start { drop_write(mut c, start)?; c.next = serial }
+                fail e
+            },
+        }
+    }
+}

@@ -4,14 +4,14 @@ namespace bus
 pub enum AuthStage { Line, Challenge, Identity, Guid, Hello }
 
 @derive(Copy, Eq, Show)
-pub enum Resource { Frame, Nodes, Depth, Queue, Properties, Serials }
+pub enum Resource { Frame, Array, Nodes, Depth, Queue, Properties, Serials }
 
 @derive(Eq, Show)
 pub enum Error {
     AmbiguousArray, Signature, Name, Type, Truncated(u64), Padding(u64), Text, Limit(Resource), Header,
     InvalidText(u64), InvalidBoolean(u64), HeaderField { at: u64, code: u8 },
     Mismatch { at: u64, expected: u8, actual: u8 },
-    Unsupported, Address, Auth(AuthStage), Closed, Timeout, Remote, Fault { name: str, reason: str }
+    Unsupported, Busy, Address, Auth(AuthStage), Closed, Timeout, Remote, Fault { name: str, reason: str }
 }
 
 priv fn basic(c: u8) -> bool {

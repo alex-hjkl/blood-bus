@@ -17,6 +17,6 @@ if [[ ${1:-} == --bench ]]; then
     blood bench "$@"
     exit 0
 fi
-for example in list mpris notify control tray roundtrip latency desktop; do
+for example in list mpris notify control tray roundtrip latency desktop network managed; do
     blood build "demo.$example.main" "$@" -o "$root/bin/$example"
 done

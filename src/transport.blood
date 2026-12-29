@@ -3,6 +3,8 @@ namespace bus
 /// A single owner serializes reads and writes. Close even after failure.
 /// Partial writes and invalid frames poison the stream.
 pub linear struct Connection {
+    priv limits: Limits = Limits {},
+    priv tx: Vec<Write> = [], priv tx_bytes: u64 = 0, priv calls: Vec<PendingCall> = [],
     priv fd: std.os.Fd, priv poll: std.sys.Poller,
     priv next: u32 = 1, priv broken: bool = false,
     priv queued: Vec<Message> = [], priv pending: u64 = 0, priv nodes: u64 = 0,
@@ -69,9 +71,10 @@ priv fn fill(mut c: Connection, size: u64, until: u64)
 pub fn Connection.send(mut c: Connection, move m: Outgoing, until: u64) -> u32
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     if c.broken { fail Error.Closed }
+    if c.tx.len() != 0 { fail Error.Busy }
     if c.next == 0 { fail Error.Limit(.Serials) }
     let id = c.next
-    let bytes = m.frame(id)?
+    let bytes = c.limits.build(m, id)?
     write_all(mut c, std.bytes.Bytes.from_vec(move bytes), until)?
     c.next = if c.next == std.u32.MAX { 0 } else { c.next + 1 }
     id
@@ -108,7 +111,7 @@ pub fn Connection.receive(mut c: Connection, until: u64) -> Message
 // Decoded values own their data, so the receive buffer can be reused immediately.
 priv fn read_step(mut c: Connection) -> Read needs { std.sys.Net } fails { Error, std.sys.IoError } {
     c.broken = true
-    let size = if c.rx.len() < 16 { 16u64 } else { frame_size(c.rx)? }
+    let size = if c.rx.len() < 16 { 16u64 } else { c.limits.frame_size(c.rx)? }
     let n = size - c.rx.len()
     if n > 0 {
         match (try std.sys.Net.recv_upto(c.fd, mut c.rx, n)) {
@@ -121,11 +124,11 @@ priv fn read_step(mut c: Connection) -> Read needs { std.sys.Net } fails { Error
             .Err(e) => fail e,
         }
     }
-    if c.rx.len() < 16 || c.rx.len() < frame_size(c.rx)? {
+    if c.rx.len() < 16 || c.rx.len() < c.limits.frame_size(c.rx)? {
         c.broken = false
         return .Progress
     }
-    let m = decode(c.rx)?
+    let m = c.limits.decode(c.rx)?
     c.broken = false
     c.rx.clear()
     if m.kind is .Unknown(_) {
@@ -181,7 +184,7 @@ priv fn owner_id(owner: Message) -> str fails { Error } {
 }
 
 /// Send a call and wait for its return or error. Preserve unrelated frames
-/// in arrival order, bounded by 64 frames and MAX_FRAME bytes.
+/// in arrival order under the configured queue limits.
 pub fn Connection.request(mut c: Connection, move m: Outgoing, until: u64) -> Message
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     if m.msg.kind != Kind.Call || (m.msg.flags & 1) != 0 { fail Error.Type }
@@ -227,7 +230,7 @@ priv fn exchange(mut c: Connection, move m: Outgoing, until: u64) -> Message
 }
 
 priv fn enqueue(mut c: Connection, move message: Message) fails { Error } {
-    if c.queued.len() >= 64 || c.pending + message.wire_bytes > MAX_FRAME || c.nodes + message.nodes > MAX_VALUES {
+    if c.queued.len() >= c.limits.queue || c.pending + message.wire_bytes > c.limits.queue_bytes || c.nodes + message.nodes > c.limits.queue_nodes {
         c.broken = true
         fail Error.Limit(.Queue)
     }

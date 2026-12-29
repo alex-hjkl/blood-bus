@@ -1,0 +1,134 @@
+namespace bus
+
+pub const OBJECT_MANAGER: str = "org.freedesktop.DBus.ObjectManager"
+priv const SNAPSHOT: str = "a{oa{sa{sv}}}"
+
+/// A rooted tree. Register parents before children and remove leaves first.
+pub struct Manager { priv root: Object, priv objects: Vec<Object> = [] }
+
+pub fn Manager.new(move path: str) -> Manager fails { Error } {
+    let root = Object.new(move path)?
+    root.method(Method { interface: OBJECT_MANAGER.clone(), member: "GetManagedObjects", output: SNAPSHOT.clone() })?
+    root.signal(Signal { interface: OBJECT_MANAGER.clone(), member: "InterfacesAdded", sig: "oa{sa{sv}}" })?
+    root.signal(Signal { interface: OBJECT_MANAGER.clone(), member: "InterfacesRemoved", sig: "oas" })?
+    Manager { root }
+}
+
+pub fn Proxy.managed(p: Proxy) -> Outgoing {
+    let target = Proxy { destination: p.destination.clone(), path: p.path.clone(), interface: OBJECT_MANAGER.clone() }
+    target.call_typed("GetManagedObjects", "", [])
+}
+
+priv fn parent_path(path: str) -> (str, str) fails { Error } {
+    let i = path.len
+    while i > 1 {
+        i -= 1
+        if path.byte(i) == '/' { return (path[..i].clone(), path[i+1..].clone()) }
+    }
+    if path == "/" { fail Error.Name }
+    ("/", path[1..].clone())
+}
+
+priv fn managed_interfaces(o: Object, mut left: Cost) -> Value fails { Error } {
+    let names = interfaces(o)
+    let bytes = o.used.bytes + o.path.len + 32 + names.len() * 288
+    let nodes = o.used.nodes + 3 + names.len() * 3
+    if bytes > left.bytes || nodes > left.nodes { fail Error.Limit(.Properties) }
+    left.bytes -= bytes
+    left.nodes -= nodes
+    let values: Vec<Value> = []
+    for name in names {
+        let props: Vec<Value> = []
+        for p in o.props {
+            if p.iface == name { props.push(property(p.name.clone(), p.sig.clone(), p.value.clone())) }
+        }
+        values.push(.Entry([.Text(name.clone()), .Array(move props)]))
+    }
+    .Array(move values)
+}
+
+priv fn snapshot_budget() -> Cost { Cost { bytes: MAX_FRAME - 2048, nodes: MAX_VALUES - 1 } }
+
+pub fn Manager.snapshot(tree: Manager) -> Value fails { Error } {
+    let left = snapshot_budget()
+    let items: Vec<Value> = []
+    for o in tree.objects {
+        let values = managed_interfaces(o, mut left)?
+        items.push(.Entry([.Path(o.path.clone()), move values]))
+    }
+    .Array(move items)
+}
+
+priv fn link_child(mut tree: Manager, path: str, adding: bool) fails { Error } {
+    let (parent, name) = parent_path(path)?
+    if parent == tree.root.path { link_node(mut tree.root, name, adding)?; return }
+    for o in mut tree.objects {
+        if o.path == parent { link_node(mut o, name, adding)?; return }
+    }
+    fail Error.Name
+}
+
+priv fn link_node(mut o: Object, name: str, adding: bool) fails { Error } {
+    if adding { o.child(name)?; return }
+    for i in 0..o.children.len() {
+        if o.children[i] == name {
+            let _ = try { o.children.remove(i)? } catch { std.NotFound {} => fail Error.Name }
+            return
+        }
+    }
+    fail Error.Name
+}
+
+pub fn Manager.add(mut tree: Manager, move o: Object) -> Outgoing fails { Error } {
+    if o.path == tree.root.path || o.children.len() != 0 { fail Error.Name }
+    for old in tree.objects { if old.path == o.path { fail Error.Name } }
+    o.property_depth = 7
+    for p in o.props { let _ = measure(p.name, p.sig, p.value, o.property_depth)? }
+    let left = snapshot_budget()
+    let values = managed_interfaces(o, mut left)?
+    let event = Event { path: tree.root.path.clone(), interface: OBJECT_MANAGER.clone(), member: "InterfacesAdded" }
+    let change = event.signal_typed("oa{sa{sv}}", [.Path(o.path.clone()), move values])
+    let _ = change.frame(1)?
+    link_child(mut tree, o.path, true)?
+    tree.objects.push(move o)
+    move change
+}
+
+pub fn Manager.remove(mut tree: Manager, path: str) -> Outgoing fails { Error } {
+    for i in 0..tree.objects.len() {
+        if tree.objects[i].path != path { continue }
+        if tree.objects[i].children.len() != 0 { fail Error.Name }
+        let names = interfaces(tree.objects[i])
+        let removed: Vec<Value> = []
+        for name in names { removed.push(.Text(name.clone())) }
+        let event = Event { path: tree.root.path.clone(), interface: OBJECT_MANAGER.clone(), member: "InterfacesRemoved" }
+        let change = event.signal_typed("oas", [.Path(path.clone()), .Array(move removed)])
+        link_child(mut tree, path, false)?
+        let _ = try { tree.objects.remove(i)? } catch { std.NotFound {} => fail Error.Name }
+        return move change
+    }
+    fail Error.Name
+}
+
+pub fn Manager.route(mut tree: Manager, m: Message) -> Option<Response> fails { Error } {
+    if m.kind != Kind.Call { fail Error.Type }
+    if m.path == tree.root.path && m.interface == OBJECT_MANAGER && m.member == "GetManagedObjects" {
+        if m.sig != "" { return .Some(m.failure(INVALID)) }
+        let values = try { tree.snapshot()? } catch {
+            Error.Limit(_) => return .Some(m.failure("org.freedesktop.DBus.Error.LimitsExceeded")), _ => ?,
+        }
+        return .Some(Response { reply: m.answer(SNAPSHOT.clone(), [move values]) })
+    }
+    for o in mut tree.objects { if o.path == m.path { return o.route(m)? } }
+    tree.root.route(m)?
+}
+
+pub fn Manager.answer(tree: Manager, m: Message, move body: Vec<Value>) -> Response fails { Error } {
+    for o in tree.objects { if o.path == m.path { return o.answer(m, move body)? } }
+    fail Error.Name
+}
+
+pub fn Manager.update(mut tree: Manager, path: str, iface: str, name: str, move value: Value) -> Outgoing fails { Error } {
+    for o in mut tree.objects { if o.path == path { return o.update(iface, name, move value)? } }
+    fail Error.Name
+}

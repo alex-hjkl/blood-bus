@@ -7,6 +7,9 @@ fi
 bin/list | grep -Fx org.freedesktop.DBus
 /usr/bin/python3 scripts/differential.py
 /usr/bin/python3 scripts/backlog.py
+/usr/bin/python3 scripts/network.py
+bash scripts/managed.sh
+DBUS_SESSION_BUS_ADDRESS="unix:path=/missing/bus;$DBUS_SESSION_BUS_ADDRESS" bin/list | grep -Fx org.freedesktop.DBus
 name=org.mpris.MediaPlayer2.blood
 path=/org/mpris/MediaPlayer2
 iface=org.mpris.MediaPlayer2.Player

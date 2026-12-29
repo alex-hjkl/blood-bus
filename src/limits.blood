@@ -1,0 +1,33 @@
+namespace bus
+
+pub const PROTOCOL_FRAME: u64 = 134_217_728
+pub const PROTOCOL_ARRAY: u64 = 67_108_864
+
+/// Per-frame and aggregate queue limits. The protocol ceilings are absolute.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    frame: u64 = MAX_FRAME,
+    values: u64 = MAX_VALUES,
+    queue: u64 = 64,
+    queue_bytes: u64 = MAX_FRAME,
+    queue_nodes: u64 = MAX_VALUES
+}
+
+pub fn Limits.check(l: Limits) fails { Error } {
+    if l.frame < 16 || l.frame > PROTOCOL_FRAME { fail Error.Limit(.Frame) }
+    if l.values == 0 || l.values > PROTOCOL_FRAME { fail Error.Limit(.Nodes) }
+    if l.queue > 4096 || l.queue_bytes > PROTOCOL_FRAME || l.queue_nodes > PROTOCOL_FRAME { fail Error.Limit(.Queue) }
+}
+
+pub fn Limits.frame_size(l: Limits, d: [u8]) -> u64 fails { Error } {
+    l.check()?
+    sizes(d, l.frame)?.total
+}
+
+pub fn Limits.encode(l: Limits, m: Message) -> Vec<u8> fails { Error } {
+    encode_serial(m, m.serial, l)?
+}
+
+pub fn Limits.build(l: Limits, out: Outgoing, serial: u32) -> Vec<u8> fails { Error } {
+    encode_serial(out.msg, serial, l)?
+}

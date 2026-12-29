@@ -78,6 +78,7 @@ priv fn get(d: [u8], mut r: Cursor, s: str, i: u64, depth: u64, ends: [u8]) -> V
         },
         'a' => {
             let n = number(d, mut r, 4)?
+            if n > PROTOCOL_ARRAY { fail Error.Limit(.Array) }
             let elem = s.byte(i + 1)
             align(d, mut r, alignment(elem))?
             if n > r.end - r.pos { fail Error.Truncated(r.pos) }

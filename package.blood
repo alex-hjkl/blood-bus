@@ -1,9 +1,8 @@
 Package {
     name: "bus"
-    version: "0.2.0"
+    version: "0.3.0"
     toolchain: "0.0.26"
     src: "src"
-    caps: [.Net, .Clock, .Env]
+    caps: [.Net, .Clock, .Env, .Fs, .Random]
     ffi: .Some { value: Ffi {} }
-    test_caps: [.Fs]
 }

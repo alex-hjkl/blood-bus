@@ -1,0 +1,92 @@
+namespace bus
+
+/// Explicit trusted endpoint. Never inferred from environment variables.
+/// For nonce-tcp provide the exact 16 bytes from the trusted nonce file.
+pub struct Tcp {
+    address: std.sys.SocketAddr, guid: str = "", nonce: Option<[u8; 16]> = .None,
+    username: str, keyring_dir: str, context: str = "org_freedesktop_general"
+}
+
+priv fn is_hex(s: str) -> bool {
+    if s.len == 0 { return false }
+    for i in 0..s.len { if (try hex(s.byte(i))) is .Err(_) { return false } }
+    true
+}
+
+priv fn challenge(line: str, context: str) -> (str, str) fails { Error } {
+    if !line.starts_with("DATA ") { fail Error.Auth(.Challenge) }
+    let text = try { std.enc.hex_decode_vec(line[5..])?.into_str()? } catch {
+        std.Malformed { .. } => fail Error.Auth(.Challenge),
+    }
+    let fields = text.split(" ")
+    if fields.len() != 3 || fields[0] != context || fields[1] == "" || !is_hex(fields[2]) { fail Error.Auth(.Challenge) }
+    for i in 0..fields[1].len { if !digit(fields[1].byte(i)) { fail Error.Auth(.Challenge) } }
+    (fields[1].clone(), fields[2].clone())
+}
+
+priv fn proof(t: Tcp, id: str, server: str, client: str) -> [u8; 20] needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let dir = std.sys.Fs.lstat(t.keyring_dir)?
+    if !(dir.kind is .Dir) || dir.mode == 0 || (dir.mode & 63) != 0 { fail Error.Auth(.Identity) }
+    let fd = std.sys.Fs.open("${t.keyring_dir}/${t.context}", .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if !(stat.kind is .File) || stat.mode == 0 || (stat.mode & 63) != 0 || stat.len > 65536 { fail Error.Auth(.Identity) }
+    let data = std.bytes.Bytes.with_capacity(stat.len)
+    defer data.zeroize()
+    if std.sys.Fs.read_at(fd, 0, stat.len, mut data)? != stat.len { fail Error.Auth(.Identity) }
+    // Keep cookies in the wipeable read buffer. Never convert the keyring to strings.
+    let bytes = data.view_of()
+    let start: u64 = 0
+    while start < bytes.len {
+        let end = std.bytes.find_byte(bytes, start, bytes.len, 10)
+        let space = std.bytes.find_byte(bytes, start, end, 32)
+        if space < end && space - start == id.len {
+            let same = for i in 0..id.len {
+                if id.byte(i) != bytes[start+i] { break false }
+            } else { true }
+            if same {
+                let split = std.bytes.find_byte(bytes, space+1, end, 32)
+                if split <= space+1 || split+1 >= end { fail Error.Auth(.Identity) }
+                for i in space+1..split { if !digit(bytes[i]) { fail Error.Auth(.Identity) } }
+                for i in split+1..end { if (try hex(bytes[i])) is .Err(_) { fail Error.Auth(.Identity) } }
+                let hash = std.crypto.Sha1.new()
+                hash.update("$server:$client:")
+                hash.update(bytes[split+1..end])
+                return hash.finish()
+            }
+        }
+        start = end + 1
+    }
+    fail Error.Auth(.Identity)
+}
+
+/// Legacy DBUS_COOKIE_SHA1 authentication for trusted networks only.
+pub fn Tcp.connect(t: Tcp, limits: Limits, until: u64) -> Connection
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+    limits.check()?
+    if t.guid != "" { check_guid(t.guid)? }
+    if !valid_member(t.context) || !t.keyring_dir.starts_with("/") || t.username.len == 0 || t.username.len > 200 { fail Error.Address }
+    let ns = remaining(until)?
+    let ts = std.os.Timespec { sec: (ns / 1_000_000_000).to_i64(), nsec: (ns % 1_000_000_000).to_i64() }
+    let fd = std.sys.Net.connect(t.address, .Some(ts))?
+    let c = attach(move fd)?
+    errdefer Connection.close(move c)
+    c.limits = limits
+    let auth = std.bytes.Bytes.with_capacity(512)
+    if t.nonce is .Some(bytes) { auth.push_bytes(bytes) }
+    auth.push_byte(0)
+    auth.push_str("AUTH DBUS_COOKIE_SHA1 ${std.enc.hex_str(t.username)}\r\n")
+    write_all(mut c, auth, until)?
+    let (id, server) = challenge(line(mut c, until)?, t.context)?
+    let random = try { std.sys.Random.bytes(16)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "") }
+    if random.len() != 16 { fail Error.Auth(.Challenge) }
+    let client = std.enc.hex_str(random)
+    let digest = proof(t, id, server, client)?
+    let response = "$client ${std.enc.hex_str(digest)}"
+    auth.clear()
+    auth.push_str("DATA ${std.enc.hex_str(response)}\r\n")
+    write_all(mut c, auth, until)?
+    begin(mut c, t.guid, until)?
+    hello(mut c, until)?
+    move c
+}

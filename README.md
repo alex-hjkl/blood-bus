@@ -33,6 +33,10 @@ The installer verifies the release archive's SHA-256. If Blood 0.0.26 is already
 
 The library stays a standalone package so the compiler pin lives in its manifest. Blood disallows pins on workspace members. [The example builder](scripts/examples.sh) copies the sources into a temporary workspace, moves the pin to that workspace's root, then builds a separate consumer. It removes the workspace on exit. Use `scripts/examples.sh --dev && scripts/interop.sh` for dev interoperability.
 
+## Version 0.3
+
+The public package adds filesystem and random capabilities for the opt-in machine ID reader and network authentication. Existing Unix calls keep their original effects. Update dependency grants as shown below. New error variants cover busy streams and oversized arrays.
+
 ## Migrating from 0.1
 
 Version 0.2 changes the public API. Calls, signals and responses produce an opaque `Outgoing`. A received `Message` exposes borrowed data through methods such as `body()` and `sender()`. Only the transport assigns serials. For standalone framing use `out.frame(1)?`. To set header flags use `out.with_flags(flags)`. To address a signal use `out.to(destination)?`.
@@ -47,7 +51,7 @@ The first element determines the array signature. Empty arrays require explicit 
 
 ## Calling a service
 
-Use a dependency named `bus`, granting `[.Net, .Clock, .Env]` and `allow_ffi: true` as in [the example manifest](examples/package.blood). The local path form requires a workspace. For a Git dependency use a pinned revision and run `blood pkg lock`. Put host services at the application boundary. Blood requires the empty `ffi: .Some { value: Ffi {} }` declaration for the standard `std.os.Libc` service used by its nonblocking Unix dialer. The package declares no foreign symbols, native libraries or C sources.
+Use a dependency named `bus`, granting `[.Net, .Clock, .Env, .Fs, .Random]` and `allow_ffi: true` as in [the example manifest](examples/package.blood). The local path form requires a workspace. For a Git dependency use a pinned revision and run `blood pkg lock`. Put host services at the application boundary. Blood requires the empty `ffi: .Some { value: Ffi {} }` declaration for the standard `std.os.Libc` service used by its nonblocking Unix dialer. The package declares no foreign symbols, native libraries or C sources.
 
 ```blood
 namespace app
@@ -74,6 +78,21 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
 - Use `proxy.get("Volume")`, `proxy.get_all()` and `proxy.set("Volume", .Double(0.5))?` to build property calls. `bus.driver` builds standard daemon calls. `set_match` adds or removes a literal match rule. Validate the received sender, path, interface, member and signature for your application.
 - For interleaved calls and services, use `send` and `receive`. Match the returned serial against `reply()` on returns and errors. The synchronous `request` queues unrelated traffic, so it cannot service a reentrant callback while waiting. A single owner must drive each connection. A borrowed socket is available through `socket()`. Use `try_receive()` until `.Pending` before waiting for readability. Process `.Ready(m)` and retry on `.Progress`, yielding to other work as needed. Each step attempts at most one nonblocking read. Sends can wait for writability. The pure codec is available for applications supplying their own transport.
 
+## Scheduling calls without blocking
+
+1. Resolve a well-known destination once with `pin` or use a unique name. Pass the built call to `c.submit(move call, until)?` and retain the serial. Use `queue` for untracked frames or `queue_response` to enqueue a service reply and its optional notification atomically.
+2. While `c.wants_write()`, call `c.flush()?`. Retry on `.Progress`, yielding as needed. On `.Pending` wait for socket writability. A synchronous send fails with `Error.Busy` while writes remain queued.
+3. Use `c.dispatch()?` as the sole reader. Handle `.Reply(m)` by `m.reply()`, route `.Incoming(m)` normally, retry on `.Progress` and wait for readability on `.Pending`. The host owns the event loop and can borrow `c.socket()`.
+4. Wake at `c.next_deadline()` even without socket activity. Either step can return `.Expired(serial)`. Calling `c.cancel(serial)?` forgets the call and removes an unsent frame. A partial write finishes to keep the stream valid. Late replies arrive as ordinary incoming messages. Neither cancellation nor timeout undoes remote work.
+
+Queue exhaustion during submission raises `Error.Limit(.Queue)`. Keep a copy of any response required for retry. Local property mutations have already happened. Use `bus.Limits { frame: 16_777_216, queue_bytes: 16_777_216 }` with its `connect`, `register`, `frame_size`, `decode`, `encode` and `build` methods to change budgets. Raising the frame limit alone leaves separate node and queue limits in place.
+
+## Reconnection and network endpoints
+
+Unix addresses can contain semicolon-separated alternatives. For automatic recovery use a `bus.Subscription` with an address, names and literal match rules. Call `open` then `receive` on the policy as in [the managed service](checks/managed.blood). On EOF it opens a replacement once and restores the rules and names. On `.Reconnected`, register the new socket, invalidate pinned proxies and resynchronize application state. Events may have been lost. Pending async work prevents replacement. Failed recovery propagates to the caller.
+
+TCP requires an explicit `bus.Tcp` and trusted credentials. See [the loopback client](checks/network.blood) and [transport trust boundaries](PROTOCOL.md#transport-trust-boundaries). Never send credentials to an untrusted endpoint.
+
 ## Diagnostics
 
 Call `reply.check()?` to raise `Error.Fault { name, reason }` on remote errors. The reason is the first string argument if present. Inspect the original message for other error data. `claim`, `pin` and `set_match` propagate driver faults. `Error.Remote` indicates an unexpected result.
@@ -88,6 +107,12 @@ Call `reply.check()?` to raise `Error.Fault { name, reason }` on remote errors. 
 4. Send with `c.respond(m, move response, deadline)?`. This honors the no-reply flag and sends pending property notifications. A property change commits before network delivery. For custom signals, construct a `bus.Event`, call `.signal(values)?`, then `send`.
 
 The application owns the object registry, access decisions, method behavior and output types. Never treat a claimed name or a match rule as authorization. See [the server example](examples/mpris.blood) and [property tests](src/object_tests.blood).
+
+## Typed methods and object trees
+
+Use `bus.bind<str, str>("org.example.Item", "Echo")?` on both sides. Call `declare` to register the method, `input` to decode a routed call and `answer` to supply a typed result. Clients use `call` followed by `result` on the matching response. The library implements `bus.Body` for `str` and `bus.Empty`. Implement it on an application record with a signature, packer and checked unpacker for other argument lists. The wire encoder still validates the packed values.
+
+Declare custom signals with `Object.signal`, child names with `child` and metadata with `annotate` or `annotate_member`. Enable Peer.GetMachineId with `o.machine_id(bus.local_machine_id()?)?` or pass a trusted machine ID. For a managed subtree use `Manager.new`, add objects in parent-first order and send the signal returned by each `add` or `remove`. Its `route` handles discovery and standard calls. Use `Proxy.managed()` to request a snapshot. [The integration service](checks/managed.blood) combines these APIs.
 
 ## Examples
 

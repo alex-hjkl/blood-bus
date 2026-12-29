@@ -31,8 +31,8 @@ priv fn pad(mut out: Vec<u8>, n: u64) {
     while out.len() % n != 0 { out.push(0) }
 }
 
-priv fn put_text(mut out: Vec<u8>, s: str, c: u8) fails { Error } {
-    if s.len > MAX_FRAME || out.len() + s.len > MAX_FRAME { fail Error.Limit(.Frame) }
+priv fn put_text(mut out: Vec<u8>, s: str, c: u8, cap: u64) fails { Error } {
+    if s.len > cap || out.len() + s.len > cap { fail Error.Limit(.Frame) }
     if std.bytes.find_byte(s, 0, s.len, 0) != s.len { fail Error.Text }
     if c == 'g' {
         out.push(s.len.to_u8())
@@ -44,19 +44,19 @@ priv fn put_text(mut out: Vec<u8>, s: str, c: u8) fails { Error } {
     out.push(0)
 }
 
-priv fn put_fields(mut out: Vec<u8>, sig: str, start: u64, end: u64, fields: Vec<Value>, depth: u64, ends: [u8], mut left: u64) fails { Error } {
+priv fn put_fields(mut out: Vec<u8>, sig: str, start: u64, end: u64, fields: Vec<Value>, depth: u64, ends: [u8], mut left: u64, cap: u64) fails { Error } {
     let i = start
     for v in fields {
         if i >= end { fail Error.Type }
-        put(mut out, sig, i, v, depth, ends, mut left)?
+        put(mut out, sig, i, v, depth, ends, mut left, cap)?
         i = ends[i].to_u64()
     }
     if i != end { fail Error.Type }
 }
 
-priv fn put(mut out: Vec<u8>, s: str, i: u64, v: Value, depth: u64, ends: [u8], mut left: u64) fails { Error } {
+priv fn put(mut out: Vec<u8>, s: str, i: u64, v: Value, depth: u64, ends: [u8], mut left: u64, cap: u64) fails { Error } {
     charge(mut left, depth, s.byte(i))?
-    if out.len() > MAX_FRAME { fail Error.Limit(.Frame) }
+    if out.len() > cap { fail Error.Limit(.Frame) }
     let c = s.byte(i)
     pad(mut out, alignment(c))
     match (c, v) {
@@ -69,16 +69,17 @@ priv fn put(mut out: Vec<u8>, s: str, i: u64, v: Value, depth: u64, ends: [u8], 
         ('x', .I64(x)) => out.push_u64_le(x.to_u64()),
         ('t', .U64(x)) => out.push_u64_le(x),
         ('d', .Double(x)) => out.push_u64_le(x.to_bits()),
-        ('s', .Text(x)) | ('o', .Path(x)) => put_text(mut out, x, c)?,
-        ('g', .Sig(x)) => { signature(x)?; put_text(mut out, x, c)? },
+        ('s', .Text(x)) | ('o', .Path(x)) => put_text(mut out, x, c, cap)?,
+        ('g', .Sig(x)) => { signature(x)?; put_text(mut out, x, c, cap)? },
         ('v', .Variant { sig, inner }) => {
             if inner.is_empty() { fail Error.Type }
             let nested = layout(sig, true)?
-            put_text(mut out, sig, 'g')?
-            put(mut out, sig, 0, inner.view(), depth + 1, nested, mut left)?
+            put_text(mut out, sig, 'g', cap)?
+            put(mut out, sig, 0, inner.view(), depth + 1, nested, mut left, cap)?
         },
         ('a', .Bytes(xs)) if s.byte(i + 1) == 'y' => {
-            if xs.len() > MAX_FRAME || out.len() + 4 + xs.len() > MAX_FRAME { fail Error.Limit(.Frame) }
+            if xs.len() > PROTOCOL_ARRAY { fail Error.Limit(.Array) }
+            if xs.len() > cap || out.len() + 4 + xs.len() > cap { fail Error.Limit(.Frame) }
             out.push_u32_le(xs.len().to_u32())
             out.push_bytes(xs)
         },
@@ -87,12 +88,13 @@ priv fn put(mut out: Vec<u8>, s: str, i: u64, v: Value, depth: u64, ends: [u8], 
             out.push_u32_le(0)
             pad(mut out, alignment(s.byte(i + 1)))
             let start = out.len()
-            for item in xs { put(mut out, s, i + 1, item, depth + 1, ends, mut left)? }
+            for item in xs { put(mut out, s, i + 1, item, depth + 1, ends, mut left, cap)? }
+            if out.len() - start > PROTOCOL_ARRAY { fail Error.Limit(.Array) }
             out.put_u32_le(at, (out.len() - start).to_u32())
         },
         ('(', .Record(xs)) | ('{', .Entry(xs)) => {
             let end = ends[i].to_u64()
-            put_fields(mut out, s, i + 1, end - 1, xs, depth + 1, ends, mut left)?
+            put_fields(mut out, s, i + 1, end - 1, xs, depth + 1, ends, mut left, cap)?
         },
         _ => fail Error.Mismatch { at: i, expected: c, actual: type_code(v) },
     }

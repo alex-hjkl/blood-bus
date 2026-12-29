@@ -74,11 +74,16 @@ priv fn authenticate(mut c: Connection, guid: str, until: u64)
     auth.clear()
     auth.push_str("DATA\r\n")
     write_all(mut c, auth, until)?
+    begin(mut c, guid, until)?
+}
+
+priv fn begin(mut c: Connection, guid: str, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     let ok = line(mut c, until)?
     if !ok.starts_with("OK ") || ok.len != 35 { fail Error.Auth(.Identity) }
     try { check_guid(ok[3..])? } catch { Error.Address => fail Error.Auth(.Guid), _ => ? }
     if guid != "" && guid != ok[3..] { fail Error.Auth(.Guid) }
-    auth.clear()
+    let auth = std.bytes.Bytes.with_capacity(7)
     auth.push_str("BEGIN\r\n")
     write_all(mut c, auth, until)?
 }
@@ -92,28 +97,64 @@ pub fn driver(move member: str, move sig: str, move body: Vec<Value>) -> Outgoin
 /// Connect to a unix:path address and register with the bus.
 pub fn connect(addr: str, until: u64) -> Connection
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    Limits {}.connect(addr, until)?
+}
+
+/// Try Unix addresses in order under one deadline. No network downgrade.
+pub fn Limits.connect(l: Limits, addr: str, until: u64) -> Connection
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    l.check()?
+    if addr.len > 4096 { fail Error.Address }
+    let entries = addr.split(";")
+    if entries.len() > 32 { fail Error.Address }
+    for i in 0..entries.len() {
+        if i + 1 == entries.len() { return dial(l, entries[i], until)? }
+        try { return dial(l, entries[i], until)? } catch {
+            Error.Timeout => fail Error.Timeout,
+            Error.Address | Error.Closed | Error.Auth(_) => continue,
+            std.sys.IoError { .. } => continue,
+            _ => ?,
+        }
+    }
+    fail Error.Address
+}
+
+priv fn dial(l: Limits, addr: str, until: u64) -> Connection
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     let (path, guid) = address(addr)?
     let _ = remaining(until)?
     let fd = try { std.os.unix_connect_nonblocking(path)? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, path),
     }
-    register(move fd, guid, until)?
+    l.register(move fd, guid, until)?
 }
 
 /// Adopt a connected Unix stream before authentication. An empty GUID
 /// accepts any server ID. Ownership transfers even if the handshake fails.
 pub fn register(move fd: std.os.Fd, guid: str, until: u64) -> Connection
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    Limits {}.register(move fd, guid, until)?
+}
+
+pub fn Limits.register(l: Limits, move fd: std.os.Fd, guid: str, until: u64) -> Connection
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     let c = attach(move fd)?
     errdefer Connection.close(move c)
+    l.check()?
+    c.limits = l
     authenticate(mut c, guid, until)?
+    hello(mut c, until)?
+    move c
+}
+
+priv fn hello(mut c: Connection, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     let hello = c.request(driver("Hello", "", []), until)?
     hello.check()?
     if hello.sig != "s" { fail Error.Auth(.Hello) }
     let .Text(id) = hello.body[0] else { fail Error.Auth(.Hello) }
     if !id.starts_with(":") || !valid_bus_name(id) { fail Error.Auth(.Hello) }
     c.unique = id.clone()
-    move c
 }
 
 pub fn session(until: u64) -> Connection
@@ -146,4 +187,32 @@ pub fn Connection.set_match(mut c: Connection, move rule: str, enabled: bool, un
     let reply = c.request(driver(move method, "s", [.Text(move rule)]), until)?
     reply.check()?
     if reply.sig != "" { fail Error.Remote }
+}
+
+/// Explicit replay policy for a Unix service or signal subscriber.
+pub struct Subscription { address: str, names: Vec<str> = [], rules: Vec<str> = [], limits: Limits = Limits {} }
+
+pub fn Subscription.open(s: Subscription, until: u64) -> Connection
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let c = s.limits.connect(s.address, until)?
+    errdefer Connection.close(move c)
+    for rule in s.rules { c.set_match(rule.clone(), true, until)? }
+    for name in s.names { c.claim(name, until)? }
+    move c
+}
+
+pub enum Delivery { Incoming(Message), Reconnected }
+
+/// On EOF restore subscriptions once, returning control before reading again.
+/// A descriptor change invalidates prior readiness registrations and pins.
+pub fn Subscription.receive(s: Subscription, mut c: Connection, until: u64) -> Delivery
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if c.tx.len() != 0 || c.calls.len() != 0 { fail Error.Busy }
+    try { return .Incoming(c.receive(until)?) } catch {
+        Error.Closed => { c.broken = true },
+        _ => ?,
+    }
+    let fresh = s.open(until)?
+    Connection.close(std.mem.replace(mut c, move fresh))
+    .Reconnected
 }

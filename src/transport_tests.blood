@@ -359,3 +359,80 @@ test "aggregate node limit rejects a second small but expanded frame" {
         assert c.broken && c.queued.len() == 1
     }
 }
+
+test "bounded async submission expiry cancellation and reply matching" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        c.limits.queue = 2
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        let first = c.submit(driver("ListNames", "", []), 0)?
+        let second = c.submit(driver("ListNames", "", []), deadline)?
+        assert (try c.submit(driver("Hello", "", []), deadline)) is .Err(.Limit(.Queue))
+        let .Expired(expired) = c.flush()? else { fail Error.Type }
+        assert expired == first && c.cancel(second)?
+        assert !c.wants_write() && c.tx_bytes == 0
+        let x = c.submit(driver("ListNames", "", []), deadline)?
+        let y = c.submit(driver("GetId", "", []), deadline)?
+        while c.wants_write() { assert c.flush()? is .Progress }
+        c.limits.queue = 3
+        let reply = Message { kind: .Return, serial: 8, reply: y, sender: ":1.43" }
+        enqueue(mut c, reply.clone())?
+        reply.sender = "org.freedesktop.DBus"
+        enqueue(mut c, reply.clone())?
+        reply.reply = x
+        enqueue(mut c, move reply)?
+        assert c.dispatch()? is .Incoming(_)
+        let .Reply(r) = c.dispatch()? else { fail Error.Type }
+        assert r.reply == y
+        assert c.dispatch()? is .Reply(_)
+        assert c.next_deadline() is .None
+    }
+}
+
+test "partial async cancellation finishes the frame and leaves the stream usable" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let (c, peer) = attached_pair(move a, move b)?
+        defer Connection.close(move c)
+        defer Connection.close(move peer)
+        let data = std.bytes.Bytes.zeroed(4_194_304)
+        let until = std.sys.Clock.now() + 5_000_000_000
+        let id = c.submit(driver("Upload", "ay", [.Bytes(data.into_vec())]), until)?
+        assert c.flush()? is .Progress
+        assert c.cancel(id)?
+        let next = c.queue(driver("ListNames", "", []))?
+        let seen = false
+        loop {
+            let _ = remaining(until)?
+            let _ = c.flush()?
+            if move peer.try_receive()? is .Ready(m) {
+                if seen { assert m.serial == next; break }
+                assert m.serial == id && m.sig == "ay"
+                seen = true
+            }
+        }
+        assert c.tx_bytes == 0 && !c.broken
+    }
+}
+
+test "response queue is atomic under backpressure" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        c.limits.queue = 1
+        let m = driver("Hello", "", []).msg
+        m.serial = 9
+        let event = Event { interface: "org.test.A", path: "/app", member: "Changed" }
+        let response = m.changed(event.signal_typed("", []))
+        assert (try c.queue_response(m, response.clone())) is .Err(.Limit(.Queue))
+        assert !c.wants_write() && c.next == 1 && c.tx_bytes == 0
+        m.flags = 1
+        c.queue_response(m, move response)?
+        assert c.tx.len() == 1 && decode(c.tx[0].bytes)?.kind == Kind.Signal
+    }
+}

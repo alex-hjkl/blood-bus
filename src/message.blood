@@ -30,7 +30,7 @@ pub fn Message.body(m: Message) -> [Value] { m.body.view_of() }
 pub struct Outgoing { priv msg: Message }
 
 pub fn Outgoing.frame(out: Outgoing, serial: u32) -> Vec<u8> fails { Error } {
-    encode_serial(out.msg, serial)?
+    encode_serial(out.msg, serial, Limits {})?
 }
 
 pub fn Outgoing.with_flags(move out: Outgoing, flags: u8) -> Outgoing {
@@ -99,19 +99,20 @@ priv fn validate(m: Message) fails { Error } {
     if m.destination != "" && !valid_bus_name(m.destination) { fail Error.Name }
 }
 
-priv fn field(mut out: Vec<u8>, code: u8, c: u8, s: str) fails { Error } {
+priv fn field(mut out: Vec<u8>, code: u8, c: u8, s: str, cap: u64) fails { Error } {
     if s == "" { return }
     pad(mut out, 8)
     out.push_bytes([code, 1, c, 0])
-    put_text(mut out, s, c)?
+    put_text(mut out, s, c, cap)?
 }
 
 /// Encode one complete little-endian frame. Requires a nonzero serial.
 pub fn encode(m: Message) -> Vec<u8> fails { Error } {
-    encode_serial(m, m.serial)?
+    encode_serial(m, m.serial, Limits {})?
 }
 
-priv fn encode_serial(m: Message, serial: u32) -> Vec<u8> fails { Error } {
+priv fn encode_serial(m: Message, serial: u32, limits: Limits) -> Vec<u8> fails { Error } {
+    limits.check()?
     if serial == 0 { fail Error.Header }
     validate(m)?
     let ends = layout(m.sig, false)?
@@ -120,24 +121,25 @@ priv fn encode_serial(m: Message, serial: u32) -> Vec<u8> fails { Error } {
     out.push_u32_le(0)
     out.push_u32_le(serial)
     out.push_u32_le(0)
-    field(mut out, 1, 'o', m.path)?
-    field(mut out, 2, 's', m.interface)?
-    field(mut out, 3, 's', m.member)?
-    field(mut out, 4, 's', m.error)?
+    field(mut out, 1, 'o', m.path, limits.frame)?
+    field(mut out, 2, 's', m.interface, limits.frame)?
+    field(mut out, 3, 's', m.member, limits.frame)?
+    field(mut out, 4, 's', m.error, limits.frame)?
     if m.reply != 0 {
         pad(mut out, 8)
         out.push_bytes([5, 1, 'u', 0])
         out.push_u32_le(m.reply)
     }
-    field(mut out, 6, 's', m.destination)?
-    field(mut out, 7, 's', m.sender)?
-    field(mut out, 8, 'g', m.sig)?
+    field(mut out, 6, 's', m.destination, limits.frame)?
+    field(mut out, 7, 's', m.sender, limits.frame)?
+    field(mut out, 8, 'g', m.sig, limits.frame)?
+    if out.len() - 16 > PROTOCOL_ARRAY { fail Error.Limit(.Array) }
     out.put_u32_le(12, (out.len() - 16).to_u32())
     pad(mut out, 8)
     let start = out.len()
-    let left = MAX_VALUES
-    put_fields(mut out, m.sig, 0, m.sig.len, m.body, 0, ends, mut left)?
-    if out.len() > MAX_FRAME { fail Error.Limit(.Frame) }
+    let left = limits.values
+    put_fields(mut out, m.sig, 0, m.sig.len, m.body, 0, ends, mut left, limits.frame)?
+    if out.len() > limits.frame { fail Error.Limit(.Frame) }
     out.put_u32_le(4, (out.len() - start).to_u32())
     move out
 }
@@ -145,7 +147,7 @@ priv fn encode_serial(m: Message, serial: u32) -> Vec<u8> fails { Error } {
 @derive(Copy)
 priv struct Sizes { header: u64, total: u64, serial: u32 }
 
-priv fn sizes(d: [u8]) -> Sizes fails { Error } {
+priv fn sizes(d: [u8], cap: u64) -> Sizes fails { Error } {
     if d.len < 16 { fail Error.Truncated(d.len) }
     if (d[0] != 'l' && d[0] != 'B') || d[3] != 1 || d[1] == 0 { fail Error.Header }
     let r = Cursor { pos: 4, end: 16, big: d[0] == 'B' }
@@ -154,12 +156,12 @@ priv fn sizes(d: [u8]) -> Sizes fails { Error } {
     if serial == 0 { fail Error.Header }
     let header = 16 + number(d, mut r, 4)?
     let total = ((header + 7) / 8) * 8 + body
-    if total > MAX_FRAME { fail Error.Limit(.Frame) }
+    if header - 16 > PROTOCOL_ARRAY || total > cap { fail Error.Limit(.Frame) }
     Sizes { header, total, serial }
 }
 
 /// Inspect the first 16 bytes before allocating the rest of a frame.
-pub fn frame_size(d: [u8]) -> u64 fails { Error } { sizes(d)?.total }
+pub fn frame_size(d: [u8]) -> u64 fails { Error } { sizes(d, MAX_FRAME)?.total }
 
 priv fn headers(d: [u8], mut r: Cursor, mut m: Message) fails { Error } {
     let seen: [bool; 256] = [false; 256]
@@ -202,12 +204,18 @@ priv fn headers(d: [u8], mut r: Cursor, mut m: Message) fails { Error } {
 
 /// Decode exactly one frame in either byte order, rejecting any suffix.
 pub fn decode(d: [u8]) -> Message fails { Error } {
-    let size = sizes(d)?
+    let limits = Limits {}
+    limits.decode(d)?
+}
+
+pub fn Limits.decode(limits: Limits, d: [u8]) -> Message fails { Error } {
+    limits.check()?
+    let size = sizes(d, limits.frame)?
     if size.total > d.len { fail Error.Truncated(d.len) }
     if size.total != d.len { fail Error.Header }
     let kind: Kind = match d[1] { 1 => .Call, 2 => .Return, 3 => .Fault, 4 => .Signal, tag => .Unknown(tag) }
     let m = Message { kind, flags: d[2], serial: size.serial }
-    let r = Cursor { pos: 16, end: size.header, big: d[0] == 'B' }
+    let r = Cursor { pos: 16, end: size.header, left: limits.values, big: d[0] == 'B' }
     headers(d, mut r, mut m)?
     validate(m)?
     let ends = layout(m.sig, false)?
@@ -215,7 +223,7 @@ pub fn decode(d: [u8]) -> Message fails { Error } {
     align(d, mut r, 8)?
     m.body = get_fields(d, mut r, m.sig, 0, m.sig.len, 0, ends)?
     if r.pos != r.end { fail Error.Type }
-    m.nodes = MAX_VALUES - r.left
+    m.nodes = limits.values - r.left
     m.wire_bytes = d.len
     move m
 }

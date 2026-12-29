@@ -5,11 +5,11 @@ Run on 2026-12-29 on Ubuntu 26.04, Linux x86-64, Blood 0.0.26 (#9278c48e), Clang
 | Check | Observed result |
 | --- | --- |
 | Compiler and lint | Passed, zero lint findings |
-| Debug and optimized | 44/44 in each mode with verdict caching disabled |
-| Guard pages, both directions | 44/44 in each mode |
-| AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer | 44/44 in each mode |
+| Debug and optimized | 50/50 in each mode with verdict caching disabled |
+| Guard pages, both directions | 50/50 in each mode |
+| AddressSanitizer, UndefinedBehaviorSanitizer, ThreadSanitizer | 50/50 in each mode |
 | Blood VM fuzz | 5,000 cases each for mutated/arbitrary frames, generated container shapes, malformed nested array lengths and numerical bit patterns |
-| Isolated bus | All five programs passed in both dev and optimized builds |
+| Isolated bus | The isolated acceptance suite passed in both dev and optimized builds |
 | Locked Git dependency | Checked and built the README client against a local Git snapshot with a fresh package cache. A negative compilation test rejected a write to a received serial |
 
 The sanitizer results describe Blood's test modes. Blood documents UBSan coverage for C/Objective-C, with Blood's own arithmetic and bounds checks separate. The library has no custom C code. The single-owner tests provide little evidence about threaded hosts. Fuzzing is bounded sampling, not an exhaustive safety proof.
@@ -22,19 +22,23 @@ The acceptance script used a fresh daemon. It exercised discovery, metadata, pla
 
 The GLib differential check generated 256 messages across both byte orders. The standalone Blood codec decoded and re-encoded them, then GLib compared each body and checked its serial and member. Tests also exercised 2,048 signals interleaved with 64 calls, queue budget recovery, rejection of excessive expanded nodes and a stalled writer.
 
+The managed service ran against two isolated daemons. After an Echo call, the first daemon exited. The service connected to the second address and reclaimed its name. Recursive gdbus introspection found the declared signal. busctl read the machine ID, changed the Label property and saw the update in GetManagedObjects. A broadcast signal reached the restored subscription and stopped the service.
+
+An independent Python loopback peer checked the TCP and nonce-TCP client preambles, a challenge against a disposable private keyring, the response digest and the Hello exchange with GLib. An unexpected context failed before a proof was sent. These checks did not use a production TCP daemon. Unit tests covered out-of-order replies, unexpected senders, expiry, cancellation after starting a 4 MiB frame, atomic response queuing and typed method dispatch. Protocol ceiling tests used synthetic lengths, without allocating a complete 128 MiB message.
+
 ## Benchmarks
 
 Blood's optimized harness, 20 samples, 25 ms minimum, one local run. These measure message processing, excluding the daemon and transport. Timing depends on CPU and system load.
 
 | Operation | Median ns/iteration | p95 ns/iteration |
 | --- | ---: | ---: |
-| Decode a nested MPRIS metadata change | 817.0 | 824.0 |
-| Encode the metadata change | 462.4 | 472.6 |
-| Encode ListNames | 174.8 | 178.9 |
-| Encode 256 nested records | 7,594.3 | 7,636.1 |
+| Decode a nested MPRIS metadata change | 875.2 | 893.5 |
+| Encode the metadata change | 524.9 | 531.9 |
+| Encode ListNames | 191.4 | 195.3 |
+| Encode 256 nested records | 8,756.4 | 8,911.9 |
 
 Before indexing type boundaries, a separate 10-sample run measured 16,172 ns for the same record array. Small-message results varied. For example, metadata decoding measured 781 ns in that earlier run.
 
-The optimized latency probe made 500 synchronous Peer.Ping calls per mode against the example under an isolated daemon. A well-known destination averaged 68,340 ns per call and 4,500 total client allocations. A proxy pinned once before timing averaged 39,738 ns and 1,500 allocations. Peak client RSS across both modes was 2,273,280 bytes. These figures include scheduling and process overhead. They are local observations, not performance guarantees.
+The optimized latency probe made 500 synchronous Peer.Ping calls per mode against the example under an isolated daemon. A well-known destination averaged 69,159 ns per call and 4,500 total client allocations. A proxy pinned once before timing averaged 37,193 ns and 1,500 allocations. Peak client RSS across both modes was 2,277,376 bytes. These figures include scheduling and process overhead. They are local observations, not performance guarantees.
 
 Reproduce with `BLOOD_NO_VERDICT_CACHE=1 make verify` and `scripts/examples.sh --dev && scripts/interop.sh`. The CI workflow targets Ubuntu 24.04 on x86-64 and ARM64 with Clang 18. Only x86-64 ran locally. It has not been run on GitHub Actions. See [protocol limits](PROTOCOL.md) for deployment considerations.

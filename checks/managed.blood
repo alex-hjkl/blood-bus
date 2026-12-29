@@ -1,0 +1,39 @@
+namespace demo.managed
+
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let .Some(addr) = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") else { fail bus.Error.Address }
+        let policy = bus.Subscription { address: addr, names: ["org.example.Tree"],
+            rules: ["type='signal',interface='org.example.Test',member='Stop'"] }
+        let until = std.sys.Clock.now() + 10_000_000_000
+        let c = policy.open(until)?
+        defer bus.Connection.close(move c)
+        let tree = bus.Manager.new("/app")?
+        let o = bus.Object.new("/app/item")?
+        o.machine_id(bus.local_machine_id()?)?
+        let echo = bus.bind<str, str>("org.example.Item", "Echo")?
+        echo.declare(mut o)?
+        o.property("org.example.Item", "Label", .Text("test"), .ReadWrite)?
+        o.signal(bus.Signal { interface: "org.example.Item", member: "Changed", sig: "s" })?
+        let _ = c.send(tree.add(move o)?, until)?
+        let restored = false
+        loop {
+            let delivery = policy.receive(mut c, until)?
+            match move delivery {
+                .Reconnected => { restored = true },
+                .Incoming(m) => {
+                    if m.kind() is .Signal && m.interface() == "org.example.Test" && m.member() == "Stop" {
+                        if !restored { fail bus.Error.Remote }
+                        return
+                    }
+                    if !(m.kind() is .Call) { continue }
+                    if move tree.route(m)? is .Some(response) {
+                        c.respond(m, move response, until)?
+                    } else {
+                        c.respond(m, echo.answer(m, echo.input(m)?)?, until)?
+                    }
+                },
+            }
+        }
+    }
+}
