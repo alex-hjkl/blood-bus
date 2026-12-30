@@ -1,5 +1,8 @@
 namespace bus
 
+// Small frames often arrive together. Read ahead by at most this much.
+priv const READ_AHEAD: u64 = 4096
+
 /// A single owner serializes reads and writes. Close even after failure.
 /// Partial writes and invalid frames poison the stream.
 pub linear struct Connection {
@@ -7,8 +10,8 @@ pub linear struct Connection {
     priv tx: Vec<Write> = [], priv tx_bytes: u64 = 0, priv calls: Vec<PendingCall> = [],
     priv fd: std.os.Fd, priv poll: std.sys.Poller,
     priv next: u32 = 1, priv broken: bool = false,
-    priv queued: Vec<Message> = [], priv pending: u64 = 0, priv nodes: u64 = 0,
-    priv events: Vec<std.sys.PollEvent> = [],
+    priv queued: std.VecDeque<Message> = std.VecDeque.new(), priv pending: u64 = 0, priv nodes: u64 = 0,
+    priv events: Vec<std.sys.PollEvent> = [], priv writing: bool = false,
     priv rx: std.bytes.Bytes, priv unique: str = ""
 }
 
@@ -31,8 +34,11 @@ priv fn remaining(until: u64) -> u64 needs { std.sys.Clock } fails { Error } {
 
 priv fn wait_io(mut c: Connection, writing: bool, until: u64)
     needs { std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
-    let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-    std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+    if c.writing != writing {
+        let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+        std.sys.Poll.modify_fd(mut c.poll, c.fd.borrow(), std.sys.Token { raw: 1 }, interest)?
+        c.writing = writing
+    }
     let timeout = std.num.min<u64>(remaining(until)?, 2_147_483_647_000_000)
     let _ = std.sys.Poll.wait(mut c.poll, mut c.events, .Some(timeout))?
 }
@@ -40,32 +46,47 @@ priv fn wait_io(mut c: Connection, writing: bool, until: u64)
 priv fn write_all(mut c: Connection, b: std.bytes.Bytes, until: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     let pos: u64 = 0
-    c.broken = true
     while pos < b.len() {
+        // Expiry before the first byte leaves the stream intact.
         let _ = remaining(until)?
-        match (try std.sys.Net.send_from(c.fd, b, pos)) {
-            .Ok(n) => {
-                if n == 0 { fail Error.Closed }
-                pos += n
-            },
-            .Err(e) if e.kind is .WouldBlock => wait_io(mut c, true, until)?,
-            .Err(e) => fail e,
-        }
+        c.broken = true
+        let n = send_some(c.fd, b, pos)?
+        pos += n
+        c.broken = pos > 0
+        if n == 0 { wait_io(mut c, true, until)? }
     }
     c.broken = false
 }
 
-priv fn fill(mut c: Connection, size: u64, until: u64)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
-    while c.rx.len() < size {
-        let _ = remaining(until)?
-        let n = size - c.rx.len()
-        match (try std.sys.Net.recv_upto(c.fd, mut c.rx, n)) {
-            .Ok(0) => fail Error.Closed,
-            .Ok(_) => continue,
-            .Err(e) if e.kind is .WouldBlock => wait_io(mut c, false, until)?,
-            .Err(e) => fail e,
-        }
+/// Attempt one write. Zero means wait for writability.
+priv fn send_some(fd: std.os.Fd, b: std.bytes.Bytes, pos: u64) -> u64
+    needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    match (try std.sys.Net.send_from(fd, b, pos)) {
+        .Ok(0) => fail Error.Closed,
+        .Ok(n) => n,
+        .Err(e) if e.kind is .WouldBlock => 0,
+        .Err(e) if disconnected(e) => fail Error.Closed,
+        .Err(e) => fail e,
+    }
+}
+
+/// Attempt one read of at most n bytes. False means wait for readability.
+priv fn recv_some(mut c: Connection, n: u64) -> bool needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    match (try std.sys.Net.recv_upto(c.fd, mut c.rx, n)) {
+        .Ok(0) => fail Error.Closed,
+        .Ok(_) => true,
+        .Err(e) if e.kind is .WouldBlock => false,
+        .Err(e) if disconnected(e) => fail Error.Closed,
+        .Err(e) => fail e,
+    }
+}
+
+// A peer that exits with our bytes unread resets the stream instead of ending it.
+priv fn disconnected(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .BrokenPipe => true,
+        .Other { code } => code == std.os.ECONNRESET,
+        _ => false,
     }
 }
 
@@ -87,7 +108,7 @@ pub fn Connection.send(mut c: Connection, move m: Outgoing, until: u64) -> u32
 pub enum Read { Ready(Message), Progress, Pending }
 
 priv fn dequeue(mut c: Connection) -> Message fails { Error } {
-    let msg = try { c.queued.remove(0)? } catch { std.NotFound {} => fail Error.Closed }
+    let .Some(msg) = c.queued.pop_front() else { fail Error.Closed }
     c.pending -= msg.wire_bytes
     c.nodes -= msg.nodes
     move msg
@@ -102,43 +123,43 @@ pub fn Connection.try_receive(mut c: Connection) -> Read
 }
 
 priv fn receive_step(mut c: Connection) -> Read needs { std.sys.Net } fails { Error, std.sys.IoError } {
-    if c.broken { fail Error.Closed }
     if c.queued.len() > 0 { return .Ready(dequeue(mut c)?) }
+    if c.broken { fail Error.Closed }
     read_step(mut c)?
 }
 
 /// Read one message. A timeout preserves a partially received frame.
+/// Messages queued before a disconnect are delivered before Error.Closed.
 pub fn Connection.receive(mut c: Connection, until: u64) -> Message
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     if c.calls.len() != 0 { fail Error.Busy }
-    if c.broken { fail Error.Closed }
     if c.queued.len() > 0 { return dequeue(mut c)? }
+    if c.broken { fail Error.Closed }
     read_frame(mut c, until)?
+}
+
+// Bytes still needed to complete the first frame in the receive buffer.
+priv fn missing(c: Connection) -> u64 fails { Error } {
+    let have = c.rx.len()
+    let size = if have < 16 { 16u64 } else { c.limits.frame_size(c.rx)? }
+    if have < size { size - have } else { 0 }
 }
 
 // Decoded values own their data, so the receive buffer can be reused immediately.
 priv fn read_step(mut c: Connection) -> Read needs { std.sys.Net } fails { Error, std.sys.IoError } {
     c.broken = true
-    let size = if c.rx.len() < 16 { 16u64 } else { c.limits.frame_size(c.rx)? }
-    let n = size - c.rx.len()
-    if n > 0 {
-        match (try std.sys.Net.recv_upto(c.fd, mut c.rx, n)) {
-            .Ok(0) => fail Error.Closed,
-            .Ok(_) => {},
-            .Err(e) if e.kind is .WouldBlock => {
-                c.broken = false
-                return .Pending
-            },
-            .Err(e) => fail e,
+    let need = missing(c)?
+    if need > 0 {
+        let arrived = recv_some(mut c, std.num.max<u64>(need, READ_AHEAD))?
+        if !arrived || missing(c)? > 0 {
+            c.broken = false
+            return if arrived { .Progress } else { .Pending }
         }
     }
-    if c.rx.len() < 16 || c.rx.len() < c.limits.frame_size(c.rx)? {
-        c.broken = false
-        return .Progress
-    }
-    let m = c.limits.decode(c.rx)?
+    let size = c.limits.frame_size(c.rx)?
+    let m = c.limits.decode(c.rx.view_range(0, size))?
     c.broken = false
-    c.rx.clear()
+    c.rx.consume(size)
     if m.kind is .Unknown(_) {
         return .Progress
     }
@@ -164,7 +185,7 @@ priv fn attach(move fd: std.os.Fd) -> Connection needs { std.sys.Net, std.sys.Po
     let poll = std.sys.Poll.open()?
     errdefer discard_poll(mut poll)
     std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-    Connection { fd, poll, rx: std.bytes.Bytes.with_capacity(256) }
+    Connection { fd, poll, rx: std.bytes.Bytes.with_capacity(READ_AHEAD) }
 }
 
 priv fn discard_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } {
@@ -243,7 +264,7 @@ priv fn enqueue(mut c: Connection, move message: Message) fails { Error } {
     }
     c.pending += message.wire_bytes
     c.nodes += message.nodes
-    c.queued.push(move message)
+    c.queued.push_back(move message)
 }
 
 priv fn matches_reply(m: Message, id: u32, sender: str) -> bool {

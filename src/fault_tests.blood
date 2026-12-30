@@ -1,0 +1,89 @@
+/// Drive the real transport over a simulated network on virtual time. The tape
+/// chooses short reads and writes, spurious EAGAIN, delivery jitter and resets.
+namespace bus
+
+priv const SCRIPT: str = "DATA\r\nOK 0123456789abcdef0123456789abcdef\r\n"
+
+/// A registered client and the raw peer that already answered its handshake.
+priv fn simulated(faults: std.sim.NetFaults, until: u64) -> (Connection, Connection)
+    needs { std.sim.NetCtrl, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let a = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let b = try { std.sys.Net.accept(listener)? } catch { e => { std.sys.Net.close_quiet(move a); fail e } }
+    let peer = try { attach(move b)? } catch { e => { std.sys.Net.close_quiet(move a); fail e } }
+    errdefer Connection.close(move peer)
+    let script = std.bytes.Bytes.new()
+    script.push_str(SCRIPT)
+    let hello = Message { kind: .Return, reply: 1, sender: "org.freedesktop.DBus", sig: "s", body: [.Text(":1.7")] }
+    try {
+        write_all(mut peer, script, until)?
+        let _ = peer.send(Outgoing { msg: move hello }, until)?
+    } catch { e => { std.sys.Net.close_quiet(move a); fail e } }
+    std.sim.NetCtrl.set_faults(faults)
+    let c = register(move a, "0123456789abcdef0123456789abcdef", until)?
+    (move c, move peer)
+}
+
+priv fn tick(i: u64, size: u64) -> Outgoing {
+    let event = Event { path: "/", interface: "org.test.A", member: "Tick" }
+    event.signal_typed("tay", [.U64(i), .Bytes(std.bytes.Bytes.zeroed(size).into_vec())])
+}
+
+priv fn is_tick(m: Message, i: u64, size: u64) -> bool {
+    m.sig == "tay" && m.body[0] is .U64(x) && x == i && m.body[1] is .Bytes(b) && b.len() == size
+}
+
+@tag("socket-seeds")
+test "short transfers EAGAIN and jitter never corrupt or reorder frames" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.TapeCtrl.seed(t.pick_any())
+        let until = std.sys.Clock.now() + 3_600_000_000_000
+        let faults = std.sim.NetFaults { short_io: true, eagain_one_in: 2 + seed % 4, max_jitter_ns: t.pick(1_000_000) }
+        let (c, peer) = simulated(faults, until)?
+        defer Connection.close(move c)
+        defer Connection.close(move peer)
+        assert c.unique_name() == ":1.7"
+        let sizes: Vec<u64> = []
+        for _i in 0..6 { sizes.push(if t.pick(4) == 0 { t.pick(20_000) } else { t.pick(64) }) }
+        // Synchronous writes one way, queued writes the other.
+        for i in 0..sizes.len() {
+            let _ = peer.send(tick(i, sizes[i]), until)?
+            let _ = c.queue(tick(i, sizes[i]))?
+        }
+        for i in 0..sizes.len() { assert is_tick(c.receive(until)?, i, sizes[i]) }
+        while c.wants_write() { if c.flush()? is .Pending { wait_io(mut c, true, until)? } }
+        // The peer first reads the handshake it answered ahead of time.
+        assert line(mut peer, until)? == "\0AUTH EXTERNAL"
+        assert line(mut peer, until)? == "DATA"
+        assert line(mut peer, until)? == "BEGIN"
+        assert peer.receive(until)?.member == "Hello"
+        for i in 0..sizes.len() { assert is_tick(peer.receive(until)?, i, sizes[i]) }
+        assert c.tx_bytes == 0 && !c.broken && !peer.broken
+    }
+}
+
+@tag("socket-seeds")
+test "a reset only ever truncates the message sequence" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.TapeCtrl.seed(t.pick_any())
+        let until = std.sys.Clock.now() + 3_600_000_000_000
+        let (c, peer) = simulated(std.sim.NetFaults {}, until)?
+        defer Connection.close(move c)
+        defer Connection.close(move peer)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, reset_one_in: 4 + seed % 16 })
+        let got: u64 = 0
+        // Any other error, such as a raw IoError, fails the test.
+        let survived = try {
+            for i in 0..8u64 {
+                let _ = peer.send(tick(i, 40), until)?
+                assert is_tick(c.receive(until)?, i, 40)
+                got += 1
+            }
+            true
+        } catch { Error.Closed => false, _ => ? }
+        assert survived == (got == 8)
+        assert survived || c.broken || peer.broken
+    }
+}

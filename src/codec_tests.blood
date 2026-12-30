@@ -269,3 +269,37 @@ test "configurable ceilings reject oversized lengths before allocation" {
     bytes[bytes.len()-1] = 5
     assert (try l.decode(bytes)) is .Err(.Limit(.Array))
 }
+
+@budget(max_heap_allocs: 8)
+priv fn decode_lean(data: [u8]) -> Message fails { Error } { decode(data)? }
+
+@budget(max_heap_allocs: 1)
+priv fn encode_lean(m: Message) -> Vec<u8> fails { Error } { encode(m)? }
+
+test "codec allocation budgets catch hidden clones" {
+    let event = Event { path: "/org/test", interface: PROPERTIES.clone(), member: "PropertiesChanged" }
+    let data = event.signal_typed("sa{sv}as", [.Text("org.test.A"), .Array([
+        property("Title", "s", .Text("a title that is too long to be stored inline")),
+        property("Length", "x", .I64(180))
+    ]), .Array([])]).frame(1)?
+    assert encode_lean(decode_lean(data)?)? == data
+}
+
+test "struct nesting stops at the protocol limit" {
+    signature("${"(".repeat(32)}y${")".repeat(32)}")?
+    assert (try signature("${"(".repeat(33)}y${")".repeat(33)}")) is .Err(.Signature)
+}
+
+test "reject descriptors and the reserved local namespace" {
+    let bytes = encode(sample("", []))?
+    bytes.put_u32_le(12, 16)
+    bytes.push_bytes([9, 1, 'u', 0, 0, 0, 0, 0])
+    assert decode(bytes)?.kind == Kind.Return
+    bytes[28] = 1
+    assert (try decode(bytes)) is .Err(.Unsupported)
+    let e = Event { path: "/org/freedesktop/DBus/Local", interface: "org.test.A", member: "Disconnected" }
+    assert (try e.signal([])?.frame(1)) is .Err(.Header)
+    e = Event { path: "/x", interface: "org.freedesktop.DBus.Local", member: "Disconnected" }
+    assert (try e.signal([])?.frame(1)) is .Err(.Header)
+    assert (try Value.Array([.Byte(1)]).signature()) is .Err(.Type)
+}

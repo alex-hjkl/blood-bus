@@ -68,7 +68,7 @@ pub fn Proxy.set_typed(p: Proxy, move name: str, move sig: str, move value: Valu
     properties(p).call_typed("Set", "ssv", [.Text(p.interface.clone()), .Text(move name), variant(move sig, move value)])
 }
 
-/// Broadcast by default. Set destination for a unicast signal.
+/// Broadcast by default. Address the built signal with Outgoing.to for unicast.
 pub struct Event { path: str, interface: str, member: str }
 
 pub fn Event.signal_typed(e: Event, move sig: str, move body: Vec<Value>) -> Outgoing {
@@ -117,7 +117,8 @@ priv fn encode_serial(m: Message, serial: u32, limits: Limits) -> Vec<u8> fails 
     validate(m)?
     let ends = layout(m.sig, false)?
     let tag: u8 = match m.kind { .Call => 1, .Return => 2, .Fault => 3, .Signal => 4, .Unknown(_) => fail Error.Unsupported }
-    let out: Vec<u8> = ['l', tag, m.flags, 1]
+    let out = Vec.with_capacity<u8>(256)
+    out.push_bytes(['l', tag, m.flags, 1])
     out.push_u32_le(0)
     out.push_u32_le(serial)
     out.push_u32_le(0)

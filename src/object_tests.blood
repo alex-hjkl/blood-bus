@@ -192,3 +192,80 @@ test "scalar bindings check wire signatures" {
     let reply = decode(method.answer(call, true)?.reply.frame(2)?)?
     assert reply.sig == "b" && method.result(reply)?
 }
+
+priv fn ask(path: str, interface: str, member: str) -> Message {
+    let p = Proxy { destination: "org.test.A", path: path.clone(), interface: interface.clone() }
+    p.call_typed(member.clone(), "", []).msg
+}
+
+test "ancestors lead introspection tools to an object" {
+    let o = Object.new("/org/test/Item")?
+    let steps: Vec<(str, str)> = [("/", "org"), ("/org", "test"), ("/org/test", "Item")]
+    for step in steps {
+        let reply = o.handle(ask(step.0, INTRO, "Introspect"))?.reply.msg
+        let .Text(xml) = reply.body[0] else { fail Error.Type }
+        assert xml == "<node><node name='${step.1}'/></node>"
+    }
+    let strangers: Vec<str> = ["/or", "/org/test/It", "/org/test/Item/x", "/org/other"]
+    for path in strangers {
+        assert o.handle(ask(path, INTRO, "Introspect"))?.reply.msg.error == "org.freedesktop.DBus.Error.UnknownObject"
+    }
+    assert o.handle(ask("/org", PROPERTIES, "GetAll"))?.reply.msg.error == "org.freedesktop.DBus.Error.UnknownObject"
+    let root = Object.new("/")?
+    assert root.handle(ask("/x", INTRO, "Introspect"))?.reply.msg.kind == Kind.Fault
+}
+
+test "Peer answers on every path" {
+    let o = Object.new("/org/test/Item")?
+    o.machine_id("0123456789abcdef0123456789abcdef")?
+    let paths: Vec<str> = ["/", "/org/test/Item", "/elsewhere"]
+    for path in paths {
+        assert o.handle(ask(path, PEER, "Ping"))?.reply.msg.kind == Kind.Return
+        assert o.handle(ask(path, PEER, "GetMachineId"))?.reply.msg.sig == "s"
+        assert o.handle(ask(path, PEER, "Nope"))?.reply.msg.error == UNKNOWN
+    }
+}
+
+test "managed objects stay readable and can emit declared signals" {
+    let tree = Manager.new("/org/app")?
+    let o = Object.new("/org/app/item")?
+    o.property("org.test.A", "Label", .Text("one"), .ReadWrite)?
+    o.signal(Signal { interface: "org.test.A", member: "Changed", sig: "s" })?
+    let _ = tree.add(move o)?
+    let _ = tree.update("/org/app/item", "org.test.A", "Label", .Text("two"))?
+    let item = tree.object("/org/app/item")?
+    assert item.read("org.test.A", "Label")? is .Text("two")
+    let event = decode(item.emit("org.test.A", "Changed", [.Text("x")])?.frame(3)?)?
+    assert event.path == "/org/app/item" && event.sig == "s"
+    assert (try tree.object("/org/app/none")) is .Err(.Name)
+    let .Some(reply) = tree.route(ask("/", INTRO, "Introspect"))? else { fail Error.Type }
+    assert reply.reply.msg.body[0] is .Text("<node><node name='org'/></node>")
+}
+
+test "remote writes compare the variant signature even for empty arrays" {
+    let o = Object.new("/test")?
+    o.define("org.test.A", "Names", "as", true, .Array([.Text("x")]))?
+    let p = Proxy { destination: "org.test.A", path: "/test", interface: "org.test.A" }
+    assert o.handle(p.set_typed("Names", "au", .Array([])).msg)?.reply.msg.error == INVALID
+    assert o.handle(p.set_typed("Names", "as", .Array([])).msg)?.reply.msg.kind == Kind.Return
+}
+
+test "budgets follow replaced values and object overhead" {
+    let limits = Limits { frame: 4096 }
+    let o = Object.new("/test", limits)?
+    o.property("org.test.A", "Blob", .Bytes([]), .ReadWrite)?
+    for size in [1500u64, 0, 1500, 10, 1500] {
+        let _ = o.update("org.test.A", "Blob", .Bytes(std.bytes.Bytes.zeroed(size).into_vec()))?
+    }
+    // Long paths alone must fill the snapshot budget before the frame limit.
+    let tree = Manager.new("/", limits)?
+    let count: u64 = 0
+    while count < 64 {
+        let item = Object.new("/${"n".repeat(100)}$count")?
+        if (try tree.add(move item)) is .Err(e) { assert e == Error.Limit(.Properties); break }
+        count += 1
+    }
+    // Each object needs at least its path and three interface names.
+    assert count > 0 && count * (100 + 96) < 4096 - 2048
+    let _ = limits.encode(sample(SNAPSHOT.clone(), [tree.snapshot()]))?
+}

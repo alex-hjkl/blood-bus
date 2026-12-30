@@ -129,9 +129,14 @@ pub fn Manager.route(mut tree: Manager, m: Message) -> Option<Response> fails { 
     tree.root.route(m)?
 }
 
-pub fn Manager.answer(tree: Manager, m: Message, move body: Vec<Value>) -> Response fails { Error } {
-    for o in tree.objects { if o.path == m.path { return o.answer(m, move body)? } }
+/// Borrow a registered object to read properties or emit its declared signals.
+pub fn Manager.object(tree: Manager, path: str) -> view Object from { tree } fails { Error } {
+    for o in tree.objects { if o.path == path { return o } }
     fail Error.Name
+}
+
+pub fn Manager.answer(tree: Manager, m: Message, move body: Vec<Value>) -> Response fails { Error } {
+    tree.object(m.path)?.answer(m, move body)?
 }
 
 pub fn Manager.update(mut tree: Manager, path: str, iface: str, name: str, move value: Value) -> Outgoing fails { Error } {

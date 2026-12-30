@@ -98,11 +98,18 @@ pub fn Message.success(m: Message) -> Response {
     Response { reply: m.answer("", []) }
 }
 
-/// Handle the standard property methods for this path. Unknown calls get
-/// protocol errors. Pass only method calls here.
+/// Handle the standard methods for this path. Introspection also answers on
+/// its ancestors so that tools can discover it. Unknown calls get protocol errors. Pass only method calls here.
 pub fn Object.handle(mut obj: Object, m: Message) -> Response fails { Error } {
     if m.kind != Kind.Call { fail Error.Type }
-    if m.path != obj.path { return m.failure("org.freedesktop.DBus.Error.UnknownObject") }
+    // Peer applies to the whole connection, whichever path it names.
+    if m.path != obj.path && m.interface != PEER {
+        if m.interface == INTRO && m.member == "Introspect" && m.sig == "" &&
+            child_towards(m.path, obj.path) is .Some(name) {
+            return Response { reply: m.answer("s", [.Text("<node><node name='$name'/></node>")]) }
+        }
+        return m.failure("org.freedesktop.DBus.Error.UnknownObject")
+    }
     if !builtin(m.interface) { return m.failure(UNKNOWN) }
     for spec in obj.methods {
         if spec.interface != m.interface || spec.member != m.member { continue }
@@ -116,6 +123,14 @@ pub fn Object.handle(mut obj: Object, m: Message) -> Response fails { Error } {
         return handle_properties(mut obj, m)?
     }
     m.failure(UNKNOWN)
+}
+
+// The next path element on the way from an ancestor down to path.
+priv fn child_towards(ancestor: str, path: str) -> Option<str> {
+    let prefix = if ancestor == "/" { "/" } else { "$ancestor/" }
+    if !path.starts_with(prefix) || path.len == prefix.len { return .None }
+    let rest = path[prefix.len..]
+    .Some(rest[..std.bytes.find_byte(rest, 0, rest.len, '/')].clone())
 }
 
 // With no interface, resolve duplicate names in registration order.

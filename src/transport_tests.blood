@@ -1,8 +1,8 @@
 namespace bus
 
 test "address escapes and GUID syntax" {
-    let (path, guid) = address("unix:guid=0123456789abcdef0123456789abcdef,path=/tmp/a%20b%2Cc")?
-    assert path == "/tmp/a b,c"
+    let (path, guid) = address("unix:guid=0123456789abcdef0123456789abcdef,path=/tmp/a%20b%2Cc*")?
+    assert path == "/tmp/a b,c*"
     assert guid.len == 32
     let bad: Vec<str> = ["unix:path=/a%00", "unix:path=/a%", "unix:path=/a%xx", "unix:path=relative", "unix:path=/a,path=/b", "unix:abstract=/a", "unix:path=/a,guid=bad", "tcp:host=localhost"]
     for s in bad { assert (try address(s)) is .Err(_) }
@@ -29,7 +29,7 @@ test "partial frame survives timeout and adjacent frames stay separate" {
     }
 }
 
-test "expired write prevents further use" {
+test "expiry before the first byte keeps the connection usable" {
     provide { std.sys.Host } {
         let (a, b) = std.sys.Unix.pair()?
         defer std.sys.Net.close_quiet(move b)
@@ -38,8 +38,8 @@ test "expired write prevents further use" {
         let expired = try { let _ = c.send(driver("Hello", "", []), 0)?; false } catch {
             Error.Timeout => true, _ => ?,
         }
-        assert expired
-        assert c.broken
+        assert expired && !c.broken && c.next == 1
+        assert c.send(driver("Hello", "", []), std.sys.Clock.now() + 1_000_000_000)? == 1
     }
 }
 
@@ -318,7 +318,20 @@ test "sustained interleaved signals drain FIFO and release both budgets" {
     }
 }
 
-test "stalled peer times out and leaves write side terminal" {
+test "a partial write is terminal but a stalled one is not" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let huge = Value.Bytes(std.bytes.Bytes.zeroed(4_194_304).into_vec())
+        let partial = try {
+            let _ = c.send(driver("Upload", "ay", [move huge]), std.sys.Clock.now() + 20_000_000)?
+            false
+        } catch { Error.Timeout => true, _ => ? }
+        assert partial && c.broken
+        assert (try c.queue(driver("Hello", "", []))) is .Err(.Closed)
+    }
     provide { std.sys.Host } {
         let (a, b) = std.sys.Unix.pair()?
         defer std.sys.Net.close_quiet(move b)
@@ -338,7 +351,7 @@ test "stalled peer times out and leaves write side terminal" {
             let _ = c.send(driver("Hello", "", []), std.sys.Clock.now() + 5_000_000)?
             false
         } catch { Error.Timeout => true, _ => ? }
-        assert expired && c.broken
+        assert expired && !c.broken
     }
 }
 
@@ -500,6 +513,208 @@ test "seeded dispatch state transitions preserve queue accounting" (seed: u64, m
             let bytes: u64 = 0
             for w in c.tx { bytes += w.bytes.len() }
             assert c.tx_bytes == bytes && c.calls.len() <= 4 && c.tx.len() <= 4
+        }
+    }
+}
+
+priv fn vanished(message: str, unread: bool) -> Connection
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let (a, b) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move b)
+    let c = attach(move a)?
+    errdefer Connection.close(move c)
+    if message != "" { std.sys.Net.send(b, encode(sample("s", [.Text(message.clone())]))?)? }
+    // Closing a Unix peer with unread input resets the stream.
+    if unread { let _ = c.send(driver("ListNames", "", []), std.sys.Clock.now() + 1_000_000_000)? }
+    move c
+}
+
+test "peer reset and broken pipe both report Closed" {
+    provide { std.sys.Host } {
+        let until = std.sys.Clock.now() + 1_000_000_000
+        let c = vanished("", true)?
+        defer Connection.close(move c)
+        assert try { let _ = c.receive(until)?; false } catch { Error.Closed => true, _ => ? }
+        let d = vanished("", false)?
+        defer Connection.close(move d)
+        assert try { let _ = d.send(driver("ListNames", "", []), until)?; false } catch { Error.Closed => true, _ => ? }
+        let e = vanished("", false)?
+        defer Connection.close(move e)
+        let _ = e.queue(driver("ListNames", "", []))?
+        assert try { let _ = e.flush()?; false } catch { Error.Closed => true, _ => ? }
+        assert e.broken
+    }
+}
+
+test "messages queued before a disconnect are still delivered" {
+    provide { std.sys.Host } {
+        let until = std.sys.Clock.now() + 1_000_000_000
+        for step in 0..3 {
+            let c = vanished("hello", false)?
+            defer Connection.close(move c)
+            // The way request finds a signal first, then the end of the stream.
+            let frame = read_frame(mut c, until)?
+            enqueue(mut c, move frame)?
+            assert try { let _ = read_frame(mut c, until)?; false } catch { Error.Closed => true, _ => ? }
+            let m = match step {
+                0 => c.receive(until)?,
+                1 => { let .Ready(m) = c.try_receive()? else { fail Error.Type }; move m },
+                _ => { let .Incoming(m) = c.dispatch()? else { fail Error.Type }; move m },
+            }
+            assert m.body[0] is .Text("hello") && c.pending == 0
+            assert try { let _ = c.receive(until)?; false } catch { Error.Closed => true, _ => ? }
+        }
+    }
+}
+
+test "adjacent frames need one read and keep a trailing fragment" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let batch: Vec<u8> = []
+        for i in 0..3u32 { batch.push_bytes(encode(sample("u", [.U32(i)]))?) }
+        let split = batch.len() - 5
+        std.sys.Net.send(b, batch[..split])?
+        for i in 0..2u32 {
+            let .Ready(m) = c.try_receive()? else { fail Error.Type }
+            let .U32(value) = m.body[0] else { fail Error.Type }
+            assert value == i
+            assert std.sys.Net.readable(c.fd)? == 0
+        }
+        assert c.try_receive()? is .Pending
+        std.sys.Net.send(b, batch[split..])?
+        let .Ready(last) = c.try_receive()? else { fail Error.Type }
+        assert last.body[0] is .U32(2) && c.rx.len() == 0
+    }
+}
+
+test "address escaping round trips" (seed: u64, mut t: std.Tape) {
+    let dir = "/run"
+    for _i in 0..(seed % 8 + 1) {
+        let c = t.pick(127).to_u8() + 1
+        if c < 128 { dir.push_byte(c) }
+    }
+    dir.push("é*")
+    let (path, _guid) = address("unix:path=${escape(dir)}")?
+    assert path == dir
+}
+
+test "session address prefers the variable then the runtime directory" {
+    provide { std.sys.Env.Test } {
+        assert (try session_address()) is .Err(.Address)
+        std.sys.Env.TestControl.set("XDG_RUNTIME_DIR", "/run/user/a b")
+        assert session_address()? == "unix:path=/run/user/a%20b/bus"
+        std.sys.Env.TestControl.set("DBUS_SESSION_BUS_ADDRESS", "")
+        assert session_address()? == "unix:path=/run/user/a%20b/bus"
+        std.sys.Env.TestControl.set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/x")
+        assert session_address()? == "unix:path=/x"
+    }
+}
+
+test "a dead stream with unsent frames can still be replaced" {
+    provide { std.sys.Host, std.os.Libc } {
+        let until = std.sys.Clock.now() + 1_000_000_000
+        let c = vanished("", false)?
+        defer Connection.close(move c)
+        let policy = Subscription { address: "unix:path=/missing/bus" }
+        let _ = c.queue(driver("ListNames", "", []))?
+        assert try { let _ = policy.receive(mut c, until)?; false } catch { Error.Busy => true, _ => ? }
+        assert try { let _ = c.flush()?; false } catch { Error.Closed => true, _ => ? }
+        // Reaching the missing address shows that recovery was attempted.
+        assert try { let _ = policy.receive(mut c, until)?; false } catch { std.sys.IoError { .. } => true, _ => ? }
+    }
+}
+
+test "handshake lines are found in a full buffer and bounded without one" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let until = std.sys.Clock.now() + 1_000_000_000
+        std.sys.Net.send(b, "DATA\r\n${"x".repeat(600)}")?
+        assert line(mut c, until)? == "DATA"
+        assert try { let _ = line(mut c, until)?; false } catch { Error.Auth(.Line) => true, _ => ? }
+        assert c.rx.len() == 512
+    }
+}
+
+test "replies must match both the serial and an already sent call" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let (c, peer) = attached_pair(move a, move b)?
+        defer Connection.close(move c)
+        defer Connection.close(move peer)
+        let until = std.sys.Clock.now() + 1_000_000_000
+        let reply = Message { kind: .Return, reply: 99, sender: "org.freedesktop.DBus" }
+        let _ = peer.send(Outgoing { msg: reply.clone() }, until)?
+        reply.reply = 1
+        let _ = peer.send(Outgoing { msg: reply.clone() }, until)?
+        assert c.request(driver("ListNames", "", []), until)?.reply == 1
+        assert c.receive(until)?.reply == 99
+        // A peer cannot answer a call that is still waiting in our queue.
+        let id = c.submit(driver("ListNames", "", []), until)?
+        let sooner = c.submit(driver("GetId", "", []), until - 1)?
+        assert c.next_deadline() is .Some(at) && at == until - 1
+        assert c.cancel(sooner)?
+        reply.reply = id
+        let _ = peer.send(Outgoing { msg: reply.clone() }, until)?
+        assert c.dispatch()? is .Incoming(_)
+        assert c.flush()? is .Progress
+        let _ = peer.send(Outgoing { msg: move reply }, until)?
+        assert c.dispatch()? is .Reply(_)
+    }
+}
+
+test "serials are never reused after the last one" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let until = std.sys.Clock.now() + 1_000_000_000
+        c.next = std.u32.MAX
+        assert c.send(driver("ListNames", "", []), until)? == std.u32.MAX
+        assert (try c.queue(driver("ListNames", "", []))) is .Err(.Limit(.Serials))
+        assert try { let _ = c.send(driver("ListNames", "", []), until)?; false } catch { Error.Limit(.Serials) => true, _ => ? }
+    }
+}
+
+test "a pinned GUID must match the server" {
+    provide { std.sys.Host } {
+        let until = std.sys.Clock.now() + 1_000_000_000
+        for matching in [true, false] {
+            let (a, b) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move b)
+            let c = attach(move a)?
+            defer Connection.close(move c)
+            std.sys.Net.send(b, "OK 0123456789abcdef0123456789abcdef\r\n")?
+            let guid = if matching { "0123456789abcdef0123456789abcdef" } else { "1123456789abcdef0123456789abcdef" }
+            let accepted = try { begin(mut c, guid, until)?; true } catch { Error.Auth(.Guid) => false, _ => ? }
+            assert accepted == matching
+        }
+    }
+}
+
+test "socket paths fit sun_path with its terminator" {
+    let _ = address("unix:path=/${"x".repeat(106)}")?
+    assert (try address("unix:path=/${"x".repeat(107)}")) is .Err(.Address)
+}
+
+test "claim fails unless this connection owns the name" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        let (c, peer) = attached_pair(move a, move b)?
+        defer Connection.close(move c)
+        defer Connection.close(move peer)
+        let until = std.sys.Clock.now() + 1_000_000_000
+        // 1 owner, 2 queued, 3 exists, 4 already owner.
+        for code in 1..=4u32 {
+            let _ = peer.send(Outgoing { msg: Message { kind: .Return, reply: code, sender: "org.freedesktop.DBus", sig: "u", body: [.U32(code)] } }, until)?
+            let owned = try { c.claim("org.test.A", until)?; true } catch { Error.Remote => false, _ => ? }
+            assert owned == (code == 1 || code == 4)
         }
     }
 }

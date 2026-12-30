@@ -77,12 +77,10 @@ pub fn Connection.flush(mut c: Connection) -> Flush
     if c.broken { fail Error.Closed }
     if expire(mut c)? is .Some(id) { return .Expired(id) }
     if c.tx.len() == 0 { return .Empty }
-    let n = match (try std.sys.Net.send_from(c.fd, c.tx[0].bytes, c.tx[0].offset)) {
-        .Ok(0) => { c.broken = true; fail Error.Closed },
-        .Ok(n) => n,
-        .Err(e) if e.kind is .WouldBlock => return .Pending,
-        .Err(e) => { c.broken = true; fail e },
-    }
+    c.broken = true
+    let n = send_some(c.fd, c.tx[0].bytes, c.tx[0].offset)?
+    c.broken = false
+    if n == 0 { return .Pending }
     c.tx[0].offset += n
     if c.tx[0].offset == c.tx[0].bytes.len() {
         for call in mut c.calls { if call.id == c.tx[0].id { call.sent = true; break } }
@@ -94,7 +92,7 @@ pub fn Connection.flush(mut c: Connection) -> Flush
 /// Use this as the sole reader while tracking calls. Late replies are Incoming.
 pub fn Connection.dispatch(mut c: Connection) -> Dispatch
     needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
-    if c.broken { fail Error.Closed }
+    if c.broken && c.queued.len() == 0 { fail Error.Closed }
     if expire(mut c)? is .Some(id) { return .Expired(id) }
     let msg = match receive_step(mut c)? {
         .Ready(m) => move m,

@@ -12,6 +12,20 @@ priv fn check_guid(s: str) fails { Error } {
     for i in 0..s.len { let _ = hex(s.byte(i))? }
 }
 
+// Bytes that may appear unescaped in an address value. 92 is a backslash.
+priv fn plain(c: u8) -> bool {
+    letter(c) || digit(c) || c == '/' || c == '.' || c == '-' || c == '*' || c == 92
+}
+
+priv fn escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len {
+        let c = s.byte(i)
+        if plain(c) { out.push(s[i..i+1]) } else { out.push("%${std.enc.hex_str([c])}") }
+    }
+    move out
+}
+
 priv fn unescape(s: str) -> str fails { Error } {
     let b: Vec<u8> = []
     let i: u64 = 0
@@ -21,9 +35,7 @@ priv fn unescape(s: str) -> str fails { Error } {
             if s.len - i < 3 { fail Error.Address }
             c = hex(s.byte(i+1))? * 16 + hex(s.byte(i+2))?
             i += 2
-        } else if !letter(c) && !digit(c) && c != '/' && c != '.' && c != '-' && c != 92 {
-            fail Error.Address
-        }
+        } else if !plain(c) { fail Error.Address }
         if c == 0 { fail Error.Address }
         b.push(c)
         i += 1
@@ -51,16 +63,22 @@ priv fn address(s: str) -> (str, str) fails { Error } {
 
 priv fn line(mut c: Connection, until: u64) -> str
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
-    c.rx.clear()
-    for i in 1..=512u64 {
-        fill(mut c, i, until)?
-        if i >= 2 && c.rx.view_of()[i-1] == 10 && c.rx.view_of()[i-2] == 13 {
-            let s = try { c.rx.to_str_range(0, i-2)? } catch { std.Malformed { .. } => fail Error.Auth(.Line) }
-            c.rx.clear()
-            return move s
-        }
+    loop {
+        if move buffered_line(mut c)? is .Some(s) { return move s }
+        if c.rx.len() >= 512 { fail Error.Auth(.Line) }
+        let _ = remaining(until)?
+        if !recv_some(mut c, 512 - c.rx.len())? { wait_io(mut c, false, until)? }
     }
-    fail Error.Auth(.Line)
+}
+
+// Later bytes stay buffered. They belong to the next line or the first frame.
+priv fn buffered_line(mut c: Connection) -> Option<str> fails { Error } {
+    let end = std.bytes.find_byte(c.rx, 0, c.rx.len(), 10)
+    if end == c.rx.len() { return .None }
+    if end == 0 || c.rx.byte(end - 1) != 13 { fail Error.Auth(.Line) }
+    let s = try { c.rx.to_str_range(0, end - 1)? } catch { std.Malformed { .. } => fail Error.Auth(.Line) }
+    c.rx.consume(end + 1)
+    .Some(move s)
 }
 
 priv fn authenticate(mut c: Connection, guid: str, until: u64)
@@ -157,10 +175,16 @@ priv fn hello(mut c: Connection, until: u64)
     c.unique = id.clone()
 }
 
+/// The configured session bus, or the socket systemd provides for each user.
+pub fn session_address() -> str needs { std.sys.Env } fails { Error } {
+    if std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS") is .Some(addr) { return addr.clone() }
+    let .Some(dir) = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") else { fail Error.Address }
+    "unix:path=${escape(dir)}/bus"
+}
+
 pub fn session(until: u64) -> Connection
     needs { std.os.Libc, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
-    let .Some(addr) = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") else { fail Error.Address }
-    connect(addr, until)?
+    connect(session_address()?, until)?
 }
 
 pub fn Connection.claim(mut c: Connection, name: str, until: u64)
@@ -203,11 +227,12 @@ pub fn Subscription.open(s: Subscription, until: u64) -> Connection
 
 pub enum Delivery { Incoming(Message), Reconnected }
 
-/// On EOF restore subscriptions once, returning control before reading again.
-/// A descriptor change invalidates prior readiness registrations and pins.
+/// On EOF or reset restore subscriptions once, returning control before reading
+/// again. A descriptor change invalidates prior readiness registrations and pins.
+/// Cancel tracked calls first. Untracked frames left on a dead stream are dropped.
 pub fn Subscription.receive(s: Subscription, mut c: Connection, until: u64) -> Delivery
     needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
-    if c.tx.len() != 0 || c.calls.len() != 0 { fail Error.Busy }
+    if c.calls.len() != 0 || (c.tx.len() != 0 && !c.broken) { fail Error.Busy }
     try { return .Incoming(c.receive(until)?) } catch {
         Error.Closed => { c.broken = true },
         _ => ?,
