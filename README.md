@@ -35,7 +35,7 @@ without touching your desktop session.
 The Blood package name is `bus`. Commit the resulting `package.lock`.
 
 ```sh
-blood pkg add github:alex-hjkl/blood-bus@v0.6.0 --name bus --allow-ffi \
+blood pkg add github:alex-hjkl/blood-bus@v0.7.0 --name bus --allow-ffi \
     --caps .Net --caps .Clock --caps .Env --caps .Fs --caps .Random
 ```
 
