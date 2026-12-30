@@ -1,4 +1,4 @@
-namespace demo.control
+namespace examples.control
 
 /// Subscribe before changing a property. A signal can arrive before the
 /// method return, in which case Connection.request queues it for receive.

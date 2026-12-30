@@ -1,13 +1,12 @@
-namespace demo.pipeline
+namespace tests.pipeline
 
 /// Hold every response until the entire batch has arrived, then reply in
 /// reverse order. Cancellation happens after the service received the call.
 pub fn main() fails { bus.Error, std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
         let until = std.sys.Clock.now() + 10_000_000_000
-        let .Some(addr) = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") else { fail bus.Error.Address }
         let limits = bus.Limits { queue: 8 }
-        let c = limits.connect(addr, until)?
+        let c = limits.connect(bus.session_address()?, until)?
         defer bus.Connection.close(move c)
         let service = bus.session(until)?
         defer bus.Connection.close(move service)

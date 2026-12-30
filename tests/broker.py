@@ -36,6 +36,6 @@ with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as list
         try:
             controller = configure(control, listener)
             env = dict(os.environ, DBUS_SESSION_BUS_ADDRESS="unix:path=" + path)
-            subprocess.run(["bin/pipeline"], check=True, env=env, timeout=12)
+            subprocess.run(["build/pipeline"], check=True, env=env, timeout=12)
         finally:
             broker.kill()

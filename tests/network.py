@@ -22,7 +22,7 @@ def run(nonce, context):
         env.pop("TEST_NONCE", None)
         if nonce:
             env["TEST_NONCE"] = "1"
-        with subprocess.Popen(["bin/network"], env=env, stderr=subprocess.PIPE) as client:
+        with subprocess.Popen(["build/network"], env=env, stderr=subprocess.PIPE) as client:
             conn, _ = listener.accept()
             conn.settimeout(4)
             with conn, conn.makefile("rwb", buffering=0) as stream:

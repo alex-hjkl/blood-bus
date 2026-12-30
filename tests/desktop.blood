@@ -1,5 +1,5 @@
 /// Opt-in, read-only smoke test. Never activate a service or send a notification.
-namespace demo.desktop
+namespace tests.desktop
 
 pub fn main() fails { bus.Error, std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {

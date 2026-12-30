@@ -1,5 +1,5 @@
 /// A one-shot StatusNotifierItem. Click the icon to dismiss it.
-namespace demo.tray
+namespace examples.tray
 
 priv const ITEM: str = "org.kde.StatusNotifierItem"
 

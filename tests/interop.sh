@@ -4,19 +4,19 @@ if [[ ${1:-} != isolated ]]; then
     exec timeout 30 dbus-run-session -- bash "$0" isolated
 fi
 
-bin/list | grep -Fx org.freedesktop.DBus
-bin/pipeline
-/usr/bin/python3 scripts/differential.py
-/usr/bin/python3 scripts/backlog.py
-/usr/bin/python3 scripts/network.py
-bash scripts/managed.sh
-DBUS_SESSION_BUS_ADDRESS="unix:path=/missing/bus;$DBUS_SESSION_BUS_ADDRESS" bin/list | grep -Fx org.freedesktop.DBus
+build/list | grep -Fx org.freedesktop.DBus
+build/pipeline
+/usr/bin/python3 tests/differential.py
+/usr/bin/python3 tests/backlog.py
+/usr/bin/python3 tests/network.py
+bash tests/managed.sh
+DBUS_SESSION_BUS_ADDRESS="unix:path=/missing/bus;$DBUS_SESSION_BUS_ADDRESS" build/list | grep -Fx org.freedesktop.DBus
 name=org.mpris.MediaPlayer2.blood
 path=/org/mpris/MediaPlayer2
 iface=org.mpris.MediaPlayer2.Player
 props=org.freedesktop.DBus.Properties
 tmp=$(mktemp -d)
-bin/mpris &
+build/mpris &
 pid=$!
 cleanup() {
     if [[ -n ${watcher:-} ]]; then kill "$watcher" 2>/dev/null || true; fi
@@ -26,16 +26,16 @@ cleanup() {
     rm -rf "$tmp"
 }
 trap cleanup EXIT
-/usr/bin/python3 scripts/notifications.py &
+/usr/bin/python3 tests/notifications.py &
 notifications=$!
 gdbus wait --session --timeout 5 org.freedesktop.Notifications
-[[ $(bin/notify) == 42 ]]
+[[ $(build/notify) == 42 ]]
 wait "$notifications"
 notifications=
-/usr/bin/python3 scripts/watcher.py &
+/usr/bin/python3 tests/watcher.py &
 watcher=$!
 gdbus wait --session --timeout 5 org.kde.StatusNotifierWatcher
-bin/tray
+build/tray
 wait "$watcher"
 watcher=
 gdbus wait --session --timeout 5 "$name"
@@ -43,7 +43,12 @@ gdbus introspect --session -d "$name" -o "$path" > "$tmp/xml"
 grep -q "readwrite d Volume" "$tmp/xml"
 busctl --user call "$name" "$path" "$props" GetAll s org.freedesktop.DBus.Peer | grep -Fx "a{sv} 0"
 busctl --user call "$name" "$path" "$props" Get ss "" Volume | grep -Fx "v d 0.5"
-bin/latency
+busctl --user tree --list "$name" | grep -Fx "$path"
+busctl --user call "$name" / org.freedesktop.DBus.Peer Ping
+socket=${DBUS_SESSION_BUS_ADDRESS#unix:path=}
+ln -s "${socket%%,*}" "$tmp/bus"
+env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$tmp" build/list | grep -Fx "$name"
+build/latency
 player() { playerctl -p blood "$@"; }
 [[ $(player status) == Stopped ]]
 [[ $(player metadata xesam:title) == 'Night Bus' ]]
@@ -69,7 +74,7 @@ grep -q InvalidArgs "$tmp/error"
 [[ $(player volume) == 0.250000 ]]
 if gdbus call --session -d "$name" -o "$path" -m "$props.Set" "$iface" PlaybackStatus "<'bad'>" 2>"$tmp/error"; then exit 1; fi
 grep -q PropertyReadOnly "$tmp/error"
-[[ $(bin/control) == 0.375 ]]
+[[ $(build/control) == 0.375 ]]
 dbus-send --session --print-reply --dest="$name" "$path" "$iface.Stop"
 [[ $(player status) == Stopped ]]
 grep -q 'PropertiesChanged.*PlaybackStatus.*Playing' "$tmp/signals"

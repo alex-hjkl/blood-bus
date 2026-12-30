@@ -23,7 +23,7 @@ for i in range(256):
         message.set_byte_order(Gio.DBusMessageByteOrder.BIG_ENDIAN)
     frames.append(bytes(message.to_blob(caps)))
     bodies.append(body)
-out = subprocess.check_output(["bin/roundtrip"], input=b"".join(frames), timeout=10)
+out = subprocess.check_output(["build/roundtrip"], input=b"".join(frames), timeout=10)
 pos = 0
 for serial, body in enumerate(bodies, 1):
     size = Gio.DBusMessage.bytes_needed(out[pos:pos+16])

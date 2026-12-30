@@ -1,5 +1,5 @@
 /// In-memory media controls. No audio backend or UI.
-namespace demo.mpris
+namespace examples.mpris
 
 priv const PATH: str = "/org/mpris/MediaPlayer2"
 priv const ROOT: str = "org.mpris.MediaPlayer2"

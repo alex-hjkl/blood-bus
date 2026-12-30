@@ -1,4 +1,4 @@
-namespace demo.notify
+namespace examples.notify
 
 /// Send a desktop notification, printing the server-assigned notification ID.
 pub fn main() fails { bus.Error, std.sys.IoError } {

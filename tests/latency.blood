@@ -1,4 +1,4 @@
-namespace demo.latency
+namespace tests.latency
 
 priv fn measure(mut c: bus.Connection, p: bus.Proxy, label: str, until: u64)
     needs { std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio } fails { bus.Error, std.sys.IoError } {

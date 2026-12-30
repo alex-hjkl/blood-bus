@@ -1,4 +1,4 @@
-namespace demo.bench
+namespace tests.bench
 
 priv fn metadata() -> bus.Outgoing {
     let event = bus.Event { path: "/org/mpris/MediaPlayer2", interface: "org.freedesktop.DBus.Properties", member: "PropertiesChanged" }

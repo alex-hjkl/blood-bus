@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as s
     with socket.socket(socket.AF_UNIX) as occupant:
         occupant.connect(path)
         result = subprocess.run(
-            ["bin/list"], timeout=2, capture_output=True,
+            ["build/list"], timeout=2, capture_output=True,
             env=dict(os.environ, DBUS_SESSION_BUS_ADDRESS="unix:path=" + path),
         )
         assert result.returncode == 1, result

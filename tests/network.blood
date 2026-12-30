@@ -1,4 +1,4 @@
-namespace demo.network
+namespace tests.network
 
 pub fn main() fails { bus.Error, std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {

@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
         try:
             address = daemon.stdout.readline()
             port = address.split("port=")[1].split(",")[0]
-            subprocess.run(["bin/network"], timeout=5, check=True, env=dict(
+            subprocess.run(["build/network"], timeout=5, check=True, env=dict(
                 os.environ, TEST_ADDRESS="127.0.0.1:" + port, TEST_USER="busfixture",
                 TEST_KEYRING=str(home / ".dbus-keyrings")))
         finally:

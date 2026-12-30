@@ -1,4 +1,4 @@
-namespace demo.list
+namespace examples.list
 
 pub fn main() fails { bus.Error, std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {

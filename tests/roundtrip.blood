@@ -1,4 +1,4 @@
-namespace demo.roundtrip
+namespace tests.roundtrip
 
 /// Transcode concatenated binary fixtures to little endian.
 pub fn main() fails { bus.Error, std.sys.IoError } {
