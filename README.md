@@ -1,4 +1,4 @@
-# blood-bus
+<h1><img src="docs/assets/logo-wordmark.svg" alt="blood-bus" height="120"></h1>
 
 [![CI](https://github.com/alex-hjkl/blood-bus/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alex-hjkl/blood-bus/actions/workflows/ci.yml)
 
