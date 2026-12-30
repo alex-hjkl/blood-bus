@@ -68,18 +68,30 @@ pub fn Object.read(obj: Object, iface: str, name: str) -> view Value from { obj 
     fail Error.Name
 }
 
-/// Refresh a property without building a PropertiesChanged signal.
-pub fn Object.refresh(mut obj: Object, iface: str, name: str, move value: Value) fails { Error } {
-    for p in mut obj.props {
-        if p.iface == iface && p.name == name {
-            let cost = measure(name, p.sig, value, obj.property_depth, obj.limits)?
-            obj.used = budget(obj.limits, obj.reserved, obj.path, obj.used, p.cost, cost)?
-            p.cost = cost
-            p.value = move value
-            return
-        }
+priv fn replace_property(mut obj: Object, index: u64, move value: Value) fails { Error } {
+    let p = obj.props[index]
+    let cost = measure(p.name, p.sig, value, obj.property_depth, obj.limits)?
+    obj.used = budget(obj.limits, obj.reserved, obj.path, obj.used, p.cost, cost)?
+    obj.props[index].cost = cost
+    obj.props[index].value = move value
+}
+
+priv fn property_index(obj: Object, iface: str, name: str) -> u64 fails { Error } {
+    for i in 0..obj.props.len() {
+        if obj.props[i].iface == iface && obj.props[i].name == name { return i }
     }
     fail Error.Name
+}
+
+/// Refresh a property without building a PropertiesChanged signal.
+pub fn Object.refresh(mut obj: Object, iface: str, name: str, move value: Value) fails { Error } {
+    let index = property_index(obj, iface, name)?
+    replace_property(mut obj, index, move value)?
+}
+
+priv fn notification(obj: Object, iface: str, move entries: Vec<Value>) -> Outgoing {
+    let event = Event { path: obj.path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged" }
+    event.signal_typed("sa{sv}as", [.Text(iface.clone()), .Array(move entries), .Array([])])
 }
 
 pub struct Change { name: str, value: Value }
@@ -88,18 +100,16 @@ pub struct Change { name: str, value: Value }
 /// Supply distinct property names on one interface. One notification covers the batch.
 pub fn Object.update_many(mut obj: Object, iface: str, move changes: Vec<Change>) -> Outgoing fails { Error } {
     if changes.len() == 0 || changes.len() > obj.props.len() { fail Error.Name }
+    if changes.len() == 1 {
+        let Change { name, value } = changes.pop() catch { _ => fail Error.Name }
+        return obj.update(iface, name, move value)?
+    }
     let indices: Vec<u64> = []
     let costs: Vec<Cost> = []
     let used = obj.used
-    let seen = Set.new<str>()
     for change in changes {
-        if seen.contains(change.name) { fail Error.Name }
-        seen.insert(change.name.clone())
-        let index = 0u64
-        while index < obj.props.len() && (obj.props[index].iface != iface || obj.props[index].name != change.name) {
-            index += 1
-        }
-        if index == obj.props.len() { fail Error.Name }
+        let index = property_index(obj, iface, change.name)?
+        for prior in indices { if prior == index { fail Error.Name } }
         indices.push(index)
         let cost = obj.props[index].cost
         used.bytes -= cost.bytes
@@ -122,26 +132,16 @@ pub fn Object.update_many(mut obj: Object, iface: str, move changes: Vec<Change>
         i += 1
     }
     obj.used = used
-    let event = Event { path: obj.path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged" }
-    event.signal_typed("sa{sv}as", [.Text(iface.clone()), .Array(move entries), .Array([])])
+    notification(obj, iface, move entries)
 }
 
 /// Update a local property (including externally read-only properties).
 /// Return the notification to send after applying the change.
 pub fn Object.update(mut obj: Object, iface: str, name: str, move value: Value) -> Outgoing fails { Error } {
-    for p in mut obj.props {
-        if p.iface == iface && p.name == name {
-            let cost = measure(name, p.sig, value, obj.property_depth, obj.limits)?
-            obj.used = budget(obj.limits, obj.reserved, obj.path, obj.used, p.cost, cost)?
-            p.cost = cost
-            let entry = property(name.clone(), p.sig.clone(), value.clone())
-            p.value = move value
-            let event = Event { path: obj.path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged" }
-            return event.signal_typed("sa{sv}as",
-                [.Text(iface.clone()), .Array([move entry]), .Array([])])
-        }
-    }
-    fail Error.Name
+    let index = property_index(obj, iface, name)?
+    replace_property(mut obj, index, move value)?
+    let p = obj.props[index]
+    notification(obj, iface, [property(name.clone(), p.sig.clone(), p.value.clone())])
 }
 
 /// Reply and optional PropertiesChanged signal. Use Connection.respond to

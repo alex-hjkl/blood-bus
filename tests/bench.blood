@@ -82,3 +82,18 @@ pub fn bench_snapshot_256(mut b: std.perf.Bencher) -> u64 {
     }
     sum
 }
+
+pub fn bench_property_batch(mut b: std.perf.Bencher) -> u64 {
+    let o = bus.Object.new("/test") catch { _ => { assert false; return 0 } }
+    o.property("org.test.A", "Count", .U64(0), .Read) catch { _ => { assert false; return 0 } }
+    o.property("org.test.A", "Ready", .Bool(false), .Read) catch { _ => { assert false; return 0 } }
+    let count = 0u64
+    while b.step() {
+        let _ = o.update_many("org.test.A", [
+            bus.Change { name: "Count", value: .U64(count) },
+            bus.Change { name: "Ready", value: .Bool(count % 2 == 0) }
+        ]) catch { _ => { assert false; return 0 } }
+        count += 1
+    }
+    count
+}

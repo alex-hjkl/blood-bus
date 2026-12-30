@@ -304,3 +304,19 @@ test "inspect a validated setter without applying it" {
     assert o.inspect_set(p.set_typed("Enabled", "s", .Text("true")).msg) is .Rejected(_)
     assert o.inspect_set(p.get_all().msg) is .Other
 }
+
+test "batch budgets account for shrinking values before growing others" {
+    let o = Object.new("/test", Limits { frame: 4096 })?
+    let blob = std.bytes.Bytes.zeroed(1500).into_vec()
+    o.property("org.test.A", "A", .Bytes([]), .Read)?
+    o.property("org.test.A", "B", .Bytes(blob.clone()), .Read)?
+    let _ = o.update_many("org.test.A", [
+        Change { name: "A", value: .Bytes(blob.clone()) },
+        Change { name: "B", value: .Bytes([]) }
+    ])?
+    assert (try o.update_many("org.test.A", [
+        Change { name: "B", value: .Bytes(move blob) }
+    ])) is .Err(.Limit(.Properties))
+    assert o.read("org.test.A", "B")? is .Bytes(b) && b.len() == 0
+    assert o.read("org.test.A", "A")? is .Bytes(a) && a.len() == 1500
+}
