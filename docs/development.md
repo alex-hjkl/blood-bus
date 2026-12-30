@@ -61,7 +61,7 @@ reply forged by an unrelated client. dbus-broker drops it.
 
 `just upgrade-blood X.Y.Z` installs that toolchain and previews the bundled rewrites
 in a temporary copy. Review the output, then update workspace.blood, the CI setup
-action and the README together and run `just ci`.
+action, the CI ARM64 archive digest and the README together and run `just ci`.
 
 ## Release
 
