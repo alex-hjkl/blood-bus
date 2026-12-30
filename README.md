@@ -44,31 +44,52 @@ requires that declaration for the standard `std.os.Libc` service, which the
 nonblocking Unix dialer uses. For local development, put both packages in one
 workspace and use the [examples manifest](examples/package.blood).
 
-## Call a service
+## Five-minute client and service
 
-Save this as `main.blood` in a package named `app`. It asks a media player to play.
+The helpers below are available in this checkout and are newer than v0.5.0.
+To try the client here, save it as `examples/ring.blood` and change the first
+line to `namespace examples.ring`. For a separate package named `app` in the
+same workspace, use the code as shown.
 
 ```blood
 namespace app
 
 pub fn main() fails { bus.Error, std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
-        let until = std.sys.Clock.now() + 5_000_000_000
+        let until = bus.timeout_ms(5000)
         let c = bus.session(until)?
         defer bus.Connection.close(move c)
-        let player = bus.Proxy {
-            destination: "org.mpris.MediaPlayer2.blood",
-            path: "/org/mpris/MediaPlayer2",
-            interface: "org.mpris.MediaPlayer2.Player"
+        let bell = bus.Proxy {
+            destination: "org.example.Bell",
+            path: "/bell",
+            interface: "org.example.Bell"
         }
-        c.request(player.call("Play", [])?, until)?.check()?
+        c.invoke(bell, "Ring", [], until)?
     }
 }
 ```
 
-Deadlines are absolute, in nanoseconds from `std.sys.Clock.now()`. `check` turns a
-remote error reply into `Error.Fault`. Keep the deferred close next to
-construction. Blood checks that every exit consumes the connection.
+From the checkout, build both programs and run them on a private bus.
+For a separate `app` package, use `app.main` as the client entry point.
+
+```sh
+mkdir -p build
+blood build examples.bell.main -o build/bell
+blood build examples.ring.main -o build/client
+dbus-run-session -- bash -ec '
+    build/bell &
+    service=$!
+    gdbus wait --session --timeout 5 org.example.Bell
+    build/client
+    wait "$service"
+'
+```
+
+The service prints `Ring!` and exits. [Walk through the service](docs/services.md)
+or try [typed calls and properties](docs/calls.md). `timeout_ms` creates an
+absolute deadline shared by the connection and call. `invoke` checks for an
+empty return and raises `Error.Fault` for a remote error. Keep the deferred
+close next to construction so every exit consumes the connection.
 
 ## Guides
 
@@ -79,13 +100,19 @@ construction. Blood checks that every exit consumes the connection.
 - [Event loops and recovery](docs/async.md) covers nonblocking calls,
   reconnection and TCP.
 - [Protocol support](docs/protocol.md) lists wire types, limits and trust boundaries.
+- [Troubleshooting](docs/troubleshooting.md) covers common setup and runtime errors.
 - [Development](docs/development.md) covers tests, benchmarks and releases.
 
 ## API guide
 
+Run `just api` to print the public signatures and summaries from source.
+Use [just proxy](docs/calls.md#generate-a-method-proxy) to generate method
+clients from introspection XML.
+
 | Task | Functions |
 | --- | --- |
 | [Connect](src/connect.blood) | `session`, `system`, `connect`, `register`, `Subscription`, `Tcp` |
+| [Client helpers](src/client.blood) | `timeout_ms`, `invoke`, `invoke_as`, `get_property`, `set_property`, `Match`, `subscribe`, `unsubscribe` |
 | [Send and receive](src/transport.blood) | `request`, `pin`, `send`, `receive`, `try_receive` |
 | [Schedule calls](src/dispatch.blood) | `submit`, `queue`, `flush`, `dispatch`, `cancel`, `next_deadline` |
 | [Build messages](src/message.blood) | `Proxy`, `Event`, `Value`, `property`, `variant` |
@@ -96,6 +123,7 @@ construction. Blood checks that every exit consumes the connection.
 
 | Program | Shows |
 | --- | --- |
+| [bell](examples/bell.blood) | A one-call service for the README client |
 | [list](examples/list.blood) | A driver call and an array reply |
 | [mpris](examples/mpris.blood) | A media player service with in-memory state |
 | [control](examples/control.blood) | Property access and change signals |

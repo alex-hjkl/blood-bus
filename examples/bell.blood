@@ -1,0 +1,25 @@
+namespace examples.bell
+
+/// Answer one Ring call, then exit. Run on a private bus with the README client.
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let bell = bus.Object.new("/bell")?
+        bell.command("org.example.Bell", "Ring")?
+        let until = bus.timeout_ms(5000)
+        let c = bus.session(until)?
+        defer bus.Connection.close(move c)
+        c.claim("org.example.Bell", until)?
+        loop {
+            let m = c.receive(std.u64.MAX)?
+            if m.kind() != bus.Kind.Call { continue }
+            let deadline = bus.timeout_ms(5000)
+            if move bell.route(m)? is .Some(response) {
+                c.respond(m, move response, deadline)?
+                continue
+            }
+            c.respond(m, m.success(), deadline)?
+            std.sys.Stdio.write_out("Ring!\n")?
+            break
+        }
+    }
+}

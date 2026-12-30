@@ -4,11 +4,12 @@ if [[ ${1:-} != isolated ]]; then
     exec timeout 30 dbus-run-session -- bash "$0" isolated
 fi
 
+python=${PYTHON:-/usr/bin/python3}
+"$python" tests/differential.py
 build/list | grep -Fx org.freedesktop.DBus
 build/pipeline
-/usr/bin/python3 tests/differential.py
-/usr/bin/python3 tests/backlog.py
-/usr/bin/python3 tests/network.py
+"$python" tests/backlog.py
+"$python" tests/network.py
 bash tests/managed.sh
 DBUS_SESSION_BUS_ADDRESS="unix:path=/missing/bus;$DBUS_SESSION_BUS_ADDRESS" build/list | grep -Fx org.freedesktop.DBus
 name=org.mpris.MediaPlayer2.blood
@@ -26,13 +27,13 @@ cleanup() {
     rm -rf "$tmp"
 }
 trap cleanup EXIT
-/usr/bin/python3 tests/notifications.py &
+"$python" tests/notifications.py &
 notifications=$!
 gdbus wait --session --timeout 5 org.freedesktop.Notifications
 [[ $(build/notify) == 42 ]]
 wait "$notifications"
 notifications=
-/usr/bin/python3 tests/watcher.py &
+"$python" tests/watcher.py &
 watcher=$!
 gdbus wait --session --timeout 5 org.kde.StatusNotifierWatcher
 build/tray

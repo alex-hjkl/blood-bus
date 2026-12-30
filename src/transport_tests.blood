@@ -718,3 +718,26 @@ test "claim fails unless this connection owns the name" {
         }
     }
 }
+
+test "signal rules validate fields before quoting" {
+    assert Match {}.rule()? == "type='signal'"
+    let filter = Match { sender: ":1.7", interface: PROPERTIES.clone(), member: "PropertiesChanged", path: "/app" }
+    assert filter.rule()? == "type='signal',sender=':1.7',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/app'"
+    assert (try Match { member: "Tick',sender=':1.2" }.rule()) is .Err(.Name)
+    assert (try Match { sender: "bad" }.rule()) is .Err(.Name)
+    assert (try Match { interface: "bad" }.rule()) is .Err(.Name)
+    assert (try Match { path: "/org//Player" }.rule()) is .Err(.InvalidPath(5))
+    assert Error.InvalidPath(5).describe() == "Invalid object path at byte 5"
+    let e = Error.UnexpectedSignature { subject: "Volume", expected: "d", actual: "s" }
+    assert e.describe() == "Volume expected signature 'd', received 's'"
+}
+
+test "reply diagnostics preserve faults and distinguish unexpected return values" {
+    let m = Message { kind: .Return, sig: "u", body: [.U32(7)] }
+    assert (try m.expect("Play", "")) is .Err(.UnexpectedSignature { subject: "Play", expected: "", actual: "u" })
+    let fault = Message { kind: .Fault, error: "org.test.Denied", sig: "s", body: [.Text("read only")] }
+    assert (try fault.expect("Set", "")) is .Err(.Fault { name: "org.test.Denied", reason: "read only" })
+    assert (try check_path("/bad/")) is .Err(.InvalidPath(4))
+    assert (try check_path("relative")) is .Err(.InvalidPath(0))
+    check_path("/")?
+}

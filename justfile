@@ -16,12 +16,34 @@ setup:
 
 [group('tools')]
 doctor:
-    blood version
+    #!/usr/bin/env bash
+    set -euo pipefail
+    expected=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+    version=$(blood version)
+    echo "$version"
+    if [[ "$version " != "blood $expected "* ]]; then
+        echo "Expected Blood $expected from workspace.blood. Run just setup or check BLOOD_TOOLCHAIN." >&2
+        exit 1
+    fi
     git --version
     "${BLOOD_CC:-clang}" --version
-    {{python}} -c 'import dbus, gi'
+
+# Check the additional tools used by the private-bus integration suite.
+[group('tools')]
+doctor-integration: doctor
+    "{{python}}" -c 'import dbus, gi'
     dbus-daemon --version | head -1
-    command -v dbus-run-session gdbus busctl playerctl
+    for tool in dbus-run-session dbus-send gdbus busctl playerctl; do command -v "$tool" || { echo "Missing $tool (see docs/development.md)" >&2; exit 1; }; done
+
+# Generate the public API reference from the current source.
+[group('tools')]
+api:
+    @blood map src --sig --docs --limit 1000
+
+# Print a Blood client for the methods of one interface in a local XML file.
+[group('tools')]
+proxy xml interface namespace:
+    @"{{python}}" tools/proxy.py "$1" "$2" "$3"
 
 # Check types, ownership and lint.
 [group('verify')]
@@ -38,7 +60,7 @@ test *args:
 [group('run')]
 build mode="--dev":
     mkdir -p build
-    for name in list mpris control notify tray; do blood build "$1" "examples.$name.main" -o "build/$name"; done
+    for name in bell list mpris control notify tray; do blood build "$1" "examples.$name.main" -o "build/$name"; done
     for name in desktop latency managed network pipeline roundtrip; do blood build "$1" "tests.$name.main" -o "build/$name"; done
 
 # List the names on your session bus.
@@ -64,14 +86,15 @@ bench *args:
 # Test against dbus-daemon, GLib, dbus-python and playerctl on private buses.
 [group('verify')]
 integration mode="--dev": (build mode)
+    bash tests/tooling.sh
     bash tests/interop.sh
     bash tests/package.sh
 
 # Test dbus-broker and TCP cookie authentication. Needs dbus-broker and libnss-wrapper.
 [group('verify')]
 extended: build
-    timeout 20 {{python}} tests/broker.py
-    timeout 15 {{python}} tests/tcp.py
+    timeout 20 "{{python}}" tests/broker.py
+    timeout 15 "{{python}}" tests/tcp.py
 
 [group('verify')]
 sanitize:

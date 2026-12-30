@@ -4,7 +4,7 @@ namespace examples.control
 /// method return, in which case Connection.request queues it for receive.
 pub fn main() fails { bus.Error, std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
-        let until = std.sys.Clock.now() + 5_000_000_000
+        let until = bus.timeout_ms(5000)
         let c = bus.session(until)?
         defer bus.Connection.close(move c)
         let p = bus.Proxy {
@@ -12,17 +12,18 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
             path: "/org/mpris/MediaPlayer2", interface: "org.mpris.MediaPlayer2.Player"
         }
         let target = c.pin(p, until)?
-        let rule = "type='signal',sender='org.mpris.MediaPlayer2.blood',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',path='/org/mpris/MediaPlayer2'"
-        c.set_match(rule.clone(), true, until)?
-        let result = c.request(target.set("Volume", .Double(0.375))?, until)?
-        result.check()?
+        let rule = bus.Match {
+            sender: target.destination.clone(), interface: bus.PROPERTIES.clone(),
+            member: "PropertiesChanged", path: target.path.clone()
+        }
+        c.subscribe(rule, until)?
+        c.set_property(target, "Volume", 0.375f64, until)?
         loop {
             let m = c.receive(until)?
-            if m.kind() == bus.Kind.Signal && m.sender() == target.destination && m.interface() == bus.PROPERTIES && m.member() == "PropertiesChanged" && m.sig() == "sa{sv}as" { break }
+            if m.kind() == bus.Kind.Signal && m.sender() == target.destination && m.path() == target.path && m.interface() == bus.PROPERTIES && m.member() == "PropertiesChanged" && m.sig() == "sa{sv}as" { break }
         }
-        c.set_match(move rule, false, until)?
-        let reply = c.request(target.get("Volume"), until)?
-        let .Double(volume) = reply.into_property("d")? else { fail bus.Error.Type }
+        c.unsubscribe(rule, until)?
+        let volume = c.get_property<f64>(target, "Volume", until)?
         std.sys.Stdio.write_out("$volume\n")?
     }
 }

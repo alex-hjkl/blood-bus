@@ -3,6 +3,17 @@
 The examples assume a `bus.Connection` named `c` and an absolute deadline named
 `until`. The [media player](../examples/mpris.blood) is a complete service.
 
+## Start with one method
+
+Run the [README tutorial](../README.md#five-minute-client-and-service) and open
+[bell.blood](../examples/bell.blood). The service registers `Ring` on the object
+at `/bell` before claiming the name. Once the name is visible, the client can call.
+
+The loop skips signals. `route` handles introspection and invalid requests, so
+only a valid `Ring` reaches `m.success()`. The service sends its reply and exits.
+To serve more calls, remove the final `break`. Keep the fresh reply deadline
+inside the loop so idle time does not consume it.
+
 ## Export an object
 
 ```blood

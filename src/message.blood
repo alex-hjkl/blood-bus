@@ -243,10 +243,16 @@ pub fn Message.check(m: Message) fails { Error } {
 /// Consume a Properties.Get reply and move out its value. Check the
 /// contained signature even for empty arrays whose element type is erased.
 pub fn Message.into_property(move m: Message, expected: str) -> Value fails { Error } {
+    let (sig, value) = property_reply(move m)?
+    if sig != expected { fail Error.Type }
+    move value
+}
+
+priv fn property_reply(move m: Message) -> (str, Value) fails { Error } {
     m.check()?
     if m.sig != "v" || m.body.len() != 1 { fail Error.Type }
     let item = try { m.body.pop()? } catch { std.NotFound {} => fail Error.Type }
     let .Variant { sig, inner } = move item else { fail Error.Type }
-    if sig != expected || inner.is_empty() { fail Error.Type }
-    inner.into_inner()
+    if inner.is_empty() { fail Error.Type }
+    (move sig, inner.into_inner())
 }

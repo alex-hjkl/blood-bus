@@ -1,0 +1,14 @@
+<node>
+  <interface name="org.example.Bell">
+    <method name="Ring"/>
+    <method name="Echo">
+      <arg type="s"/>
+      <arg type="u" direction="in"/>
+      <arg type="s" direction="out"/>
+    </method>
+    <method name="Snapshot">
+      <arg type="as"/>
+      <arg type="a{sv}" direction="out"/>
+    </method>
+  </interface>
+</node>

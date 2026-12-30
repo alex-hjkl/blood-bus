@@ -1,13 +1,16 @@
 # Development
 
 Start with the [build requirements](../README.md#requirements) and install
-[just](https://just.systems). Run commands from the repository root. Integration
-tests also use the following packages, named as on Ubuntu 24.04.
+[just](https://just.systems). Run `just setup` from the repository root to fetch
+packages and verify the pinned Blood version, Git and Clang. That is enough
+for `just check` and `just test`.
+
+Integration tests also use the following packages, named as on Ubuntu 24.04.
 
 ```sh
 sudo apt-get install dbus dbus-daemon libglib2.0-bin systemd playerctl \
     python3-dbus python3-gi clang-18 lld-18 libclang-rt-18-dev
-just setup
+just doctor-integration
 ```
 
 Set `BLOOD_CC=clang-18` for the sanitizers, and `PYTHON` if the system Python with
@@ -17,6 +20,9 @@ GLib is not `/usr/bin/python3`. Set `BLOOD_NO_VERDICT_CACHE=1` to rerun unchange
 
 | Command | Checks |
 | --- | --- |
+| `just doctor` | Check the workspace compiler pin, Git and Clang |
+| `just doctor-integration` | Also check Python modules and private-bus tools |
+| `just api` | Print public signatures and documentation summaries from source |
 | `just check` | Types, ownership, capabilities and lint |
 | `just test` | Blood tests. Narrow them with `just test -k TEXT` or `just test --failed` |
 | `just fuzz 5000` | Fuzz the codec in the VM and sweep seeds through the socket tests |

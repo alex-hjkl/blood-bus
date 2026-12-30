@@ -11,6 +11,7 @@ pub enum Error {
     AmbiguousArray, Signature, Name, Type, Truncated(u64), Padding(u64), Text, Limit(Resource), Header,
     InvalidText(u64), InvalidBoolean(u64), HeaderField { at: u64, code: u8 },
     Mismatch { at: u64, expected: u8, actual: u8 },
+    InvalidPath(u64), UnexpectedSignature { subject: str, expected: str, actual: str },
     Unsupported, Busy, Address, Auth(AuthStage), Closed, Timeout, Remote, Fault { name: str, reason: str }
 }
 
@@ -76,16 +77,19 @@ priv fn alignment(c: u8) -> u64 {
 priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
 priv fn letter(c: u8) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' }
 
-pub fn valid_path(s: str) -> bool {
-    if s == "/" { return true }
-    if s.len < 2 || s.byte(0) != '/' { return false }
+pub fn valid_path(s: str) -> bool { (try check_path(s)) is .Ok(_) }
+
+/// Report the first invalid byte offset, counting from zero.
+pub fn check_path(s: str) fails { Error } {
+    if s == "/" { return }
+    if s.len == 0 || s.byte(0) != '/' { fail Error.InvalidPath(0) }
     let first = true
     for i in 1..s.len {
         let c = s.byte(i)
-        if !letter(c) && !digit(c) && (first || c != '/') { return false }
+        if !letter(c) && !digit(c) && (first || c != '/') { fail Error.InvalidPath(i) }
         first = c == '/'
     }
-    !first
+    if first { fail Error.InvalidPath(s.len - 1) }
 }
 
 priv fn name(s: str, bus_name: bool, member: bool) -> bool {
@@ -110,3 +114,22 @@ priv fn name(s: str, bus_name: bool, member: bool) -> bool {
 pub fn valid_interface(s: str) -> bool { name(s, false, false) }
 pub fn valid_member(s: str) -> bool { name(s, false, true) }
 pub fn valid_bus_name(s: str) -> bool { name(s, true, false) }
+
+/// Format a diagnostic for display. Remote fault text comes from the peer.
+pub fn Error.describe(e: Error) -> str {
+    match e {
+        .InvalidPath(at) => "Invalid object path at byte $at",
+        .UnexpectedSignature { subject, expected, actual } => "$subject expected signature '$expected', received '$actual'",
+        .Fault { name, reason } => if reason == "" { name.clone() } else { "$name: $reason" },
+        .AmbiguousArray => "Cannot infer an empty array's element type. Supply an explicit signature.",
+        .Signature => "Invalid D-Bus type signature",
+        .Name => "Invalid D-Bus name, interface, member or path",
+        .Type => "Value does not match the expected D-Bus type",
+        .Remote => "Unexpected reply from the remote service",
+        .Timeout => "D-Bus deadline expired",
+        .Busy => "Finish pending calls or flush queued writes first",
+        .Closed => "D-Bus connection closed",
+        .Address => "Invalid or unsupported D-Bus address",
+        _ => "$e",
+    }
+}

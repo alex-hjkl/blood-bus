@@ -13,6 +13,7 @@ cp -R src examples tests package.blood package.lock workspace.blood "$tmp/librar
     git tag v0.1.0
 )
 "${PYTHON:-/usr/bin/python3}" tests/docs.py "$tmp/app"
+"${PYTHON:-/usr/bin/python3}" tools/proxy.py tests/proxy.xml org.example.Bell app.bell > "$tmp/app/proxy.blood"
 toolchain=$(grep -o 'toolchain: "[^"]*"' workspace.blood)
 cat >"$tmp/app/package.blood" <<MANIFEST
 Package {
@@ -22,12 +23,35 @@ Package {
     ffi: Ffi {}
 }
 MANIFEST
+cp build/bell "$tmp/app/bell"
 cd "$tmp/app"
 export BLOOD_PKG_CACHE="$tmp/cache"
 blood pkg add "file://$tmp/library" --name bus --tag v0.1.0 --allow-ffi \
     --caps .Net --caps .Clock --caps .Env --caps .Fs --caps .Random
 blood --frozen check
 blood --frozen build app.main -o client
+cat >generated.blood <<'BLOOD'
+namespace app.generated
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let until = bus.timeout_ms(5000)
+        let c = bus.session(until)?
+        defer bus.Connection.close(move c)
+        let p = bus.Proxy { destination: "org.example.Bell", path: "/bell", interface: app.bell.INTERFACE.clone() }
+        app.bell.call_Ring(mut c, p, until)?
+    }
+}
+BLOOD
+blood --frozen build app.generated.main -o generated
+for client in client generated; do
+    timeout 15 dbus-run-session -- bash -ec '
+        ./bell &
+        service=$!
+        gdbus wait --session --timeout 5 org.example.Bell
+        "./$1"
+        wait "$service"
+    ' bash "$client" | grep -Fx 'Ring!'
+done
 
 # A consumer cannot leak a connection, use it after close, or forge received data.
 reject() {

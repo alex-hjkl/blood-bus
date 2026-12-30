@@ -87,3 +87,31 @@ test "a reset only ever truncates the message sequence" (seed: u64, mut t: std.T
         assert survived || c.broken || peer.broken
     }
 }
+
+test "client helpers share a deadline and check method and property replies" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.TapeCtrl.seed(1)
+        let now = std.sys.Clock.now()
+        assert timeout_ms(0) == now
+        assert timeout_ms(std.u64.MAX) == std.u64.MAX
+        let until = timeout_ms(5000)
+        assert until == now + 5_000_000_000
+        let (c, peer) = simulated(std.sim.NetFaults {}, until)?
+        defer Connection.close(move c)
+        defer Connection.close(move peer)
+        let p = Proxy { destination: ":1.9", path: "/", interface: "org.test.Player" }
+        let _ = peer.send(Outgoing { msg: Message { kind: .Return, sender: ":1.9", reply: 2, sig: "u", body: [.U32(7)] } }, until)?
+        let _ = peer.send(Outgoing { msg: Message { kind: .Return, sender: ":1.9", reply: 3, sig: "v", body: [variant("s", .Text("bad"))] } }, until)?
+        let _ = peer.send(Outgoing { msg: Message { kind: .Fault, sender: ":1.9", reply: 4, error: "org.test.Denied" } }, until)?
+        assert c.invoke_as<u32>(p, "Count", [], until)? == 7
+        assert try { let _ = c.get_property<f64>(p, "Volume", until)?; false } catch {
+            Error.UnexpectedSignature { subject, expected, actual } => subject == "Volume" && expected == "d" && actual == "s",
+            _ => ?,
+        }
+        assert try { c.invoke(p, "Play", [], until)?; false } catch {
+            Error.Fault { name, reason } => name == "org.test.Denied" && reason == "", _ => ?,
+        }
+        assert try { c.set_property(p, "Volume", Empty {}, until)?; false } catch { Error.Signature => true, _ => ? }
+        assert c.next == 5
+    }
+}

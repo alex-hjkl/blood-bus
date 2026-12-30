@@ -1,0 +1,96 @@
+namespace bus
+
+/// Absolute monotonic deadline. Saturate if the duration exceeds the clock range.
+pub fn timeout_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if ms > (std.u64.MAX - now) / 1_000_000 { return std.u64.MAX }
+    now + ms * 1_000_000
+}
+
+/// Call a method that returns no arguments. Remote errors propagate as Fault.
+pub fn Connection.invoke(mut c: Connection, p: Proxy, move member: str, move args: Vec<Value>, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let _ = c.invoke_as<Empty>(p, move member, move args, until)?
+}
+
+/// Infer input types and unpack the complete reply using Body.
+pub fn Connection.invoke_as<T: Body>(mut c: Connection, p: Proxy, move member: str, move args: Vec<Value>, until: u64) -> T
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    check_path(p.path)?
+    let expected = Body.wire_type(Option.None<T>)
+    signature(expected)?
+    let reply = c.request(p.call(member.clone(), move args)?, until)?
+    reply.expect(member, expected)?
+    Body.unpack(reply.body())?
+}
+
+/// Check a method return and report its signature in the context of a call.
+pub fn Message.expect(m: Message, subject: str, expected: str) fails { Error } {
+    m.check()?
+    expect_signature(subject, expected, m.sig)?
+}
+
+priv fn expect_signature(subject: str, expected: str, actual: str) fails { Error } {
+    if actual != expected {
+        fail Error.UnexpectedSignature { subject: subject.clone(), expected: expected.clone(), actual: actual.clone() }
+    }
+}
+
+priv fn property_type<T: Body>(p: Proxy, key: str) -> str fails { Error } {
+    check_path(p.path)?
+    if !valid_interface(p.interface) || !valid_member(key) { fail Error.Name }
+    let sig = Body.wire_type(Option.None<T>)
+    single(sig)?
+    move sig
+}
+
+/// Read one property. T must represent exactly one complete D-Bus type.
+pub fn Connection.get_property<T: Body>(mut c: Connection, p: Proxy, key: str, until: u64) -> T
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let expected = property_type<T>(p, key)?
+    let reply = c.request(p.get(key.clone()), until)?
+    let (sig, value) = property_reply(move reply)?
+    expect_signature(key, expected, sig)?
+    let values: Vec<Value> = [move value]
+    Body.unpack(values.view_of())?
+}
+
+/// Write one property and check the empty Properties.Set reply.
+pub fn Connection.set_property<T: Body>(mut c: Connection, p: Proxy, key: str, move value: T, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    let sig = property_type<T>(p, key)?
+    let values = Body.pack(move value)
+    if values.len() != 1 { fail Error.Type }
+    let item = try { values.pop()? } catch { std.NotFound {} => fail Error.Type }
+    let reply = c.request(p.set_typed(key.clone(), move sig, move item), until)?
+    reply.expect(key, "")?
+}
+
+/// Empty fields are wildcards. The identifier grammars exclude quoting characters.
+pub struct Match { sender: str = "", interface: str = "", member: str = "", path: str = "" }
+
+/// Build a signal rule for set_match or Subscription.rules.
+pub fn Match.rule(m: Match) -> str fails { Error } {
+    if (m.sender != "" && !valid_bus_name(m.sender)) ||
+       (m.interface != "" && !valid_interface(m.interface)) ||
+       (m.member != "" && !valid_member(m.member)) { fail Error.Name }
+    if m.path != "" { check_path(m.path)? }
+    let rule = "type='signal'"
+    if m.sender != "" { rule.push(",sender='${m.sender}'") }
+    if m.interface != "" { rule.push(",interface='${m.interface}'") }
+    if m.member != "" { rule.push(",member='${m.member}'") }
+    if m.path != "" { rule.push(",path='${m.path}'") }
+    move rule
+}
+
+/// Install a signal filter. Always verify the actual sender on receipt.
+pub fn Connection.subscribe(mut c: Connection, filter: Match, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    c.set_match(filter.rule()?, true, until)?
+}
+
+/// Remove one installation of this signal filter.
+pub fn Connection.unsubscribe(mut c: Connection, filter: Match, until: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    c.set_match(filter.rule()?, false, until)?
+}
