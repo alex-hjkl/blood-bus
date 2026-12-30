@@ -36,15 +36,14 @@ priv fn player() -> bus.Object fails { bus.Error } {
 
 priv fn handle(mut o: bus.Object, m: bus.Message) -> bus.Response fails { bus.Error } {
     if m.path() != PATH { return o.handle(m)? }
-    if m.interface() == bus.PROPERTIES && m.member() == "Set" && m.sig() == "ssv" {
-        if m.body()[2] is .Variant { inner, .. } {
-            if inner.view() is .Double(x) {
-                if !x.is_finite() { return m.failure("org.freedesktop.DBus.Error.InvalidArgs") }
-                if x < 0.0 && m.body()[0] is .Text(iface) && (iface == PLAYER || iface == "") && m.body()[1] is .Text("Volume") {
-                    return m.changed(o.update(PLAYER, "Volume", .Double(0.0))?)
-                }
-            }
-        }
+    match move o.inspect_set(m) {
+        .Other => {},
+        .Rejected(response) => return move response,
+        .Write { interface, name, value } => {
+            let .Double(x) = value else { return m.failure("org.freedesktop.DBus.Error.InvalidArgs") }
+            if !x.is_finite() { return m.failure("org.freedesktop.DBus.Error.InvalidArgs") }
+            return m.changed(o.update(interface, name, .Double(if x < 0.0 { 0.0 } else { x }))?)
+        },
     }
     let routed = o.route(m)?
     if move routed is .Some(response) { return move response }

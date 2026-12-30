@@ -68,6 +68,64 @@ pub fn Object.read(obj: Object, iface: str, name: str) -> view Value from { obj 
     fail Error.Name
 }
 
+/// Refresh a property without building a PropertiesChanged signal.
+pub fn Object.refresh(mut obj: Object, iface: str, name: str, move value: Value) fails { Error } {
+    for p in mut obj.props {
+        if p.iface == iface && p.name == name {
+            let cost = measure(name, p.sig, value, obj.property_depth, obj.limits)?
+            obj.used = budget(obj.limits, obj.reserved, obj.path, obj.used, p.cost, cost)?
+            p.cost = cost
+            p.value = move value
+            return
+        }
+    }
+    fail Error.Name
+}
+
+pub struct Change { name: str, value: Value }
+
+/// Validate every replacement and the final budget before committing any change.
+/// Supply distinct property names on one interface. One notification covers the batch.
+pub fn Object.update_many(mut obj: Object, iface: str, move changes: Vec<Change>) -> Outgoing fails { Error } {
+    if changes.len() == 0 || changes.len() > obj.props.len() { fail Error.Name }
+    let indices: Vec<u64> = []
+    let costs: Vec<Cost> = []
+    let used = obj.used
+    let seen = Set.new<str>()
+    for change in changes {
+        if seen.contains(change.name) { fail Error.Name }
+        seen.insert(change.name.clone())
+        let index = 0u64
+        while index < obj.props.len() && (obj.props[index].iface != iface || obj.props[index].name != change.name) {
+            index += 1
+        }
+        if index == obj.props.len() { fail Error.Name }
+        indices.push(index)
+        let cost = obj.props[index].cost
+        used.bytes -= cost.bytes
+        used.nodes -= cost.nodes
+    }
+    for i in 0..changes.len() {
+        let p = obj.props[indices[i]]
+        let cost = measure(p.name, p.sig, changes[i].value, obj.property_depth, obj.limits)?
+        used = budget(obj.limits, obj.reserved, obj.path, used, Cost { bytes: 0, nodes: 0 }, cost)?
+        costs.push(cost)
+    }
+    let entries: Vec<Value> = []
+    let i = 0u64
+    for change in move changes {
+        let index = indices[i]
+        let Change { name, value } = move change
+        entries.push(property(move name, obj.props[index].sig.clone(), value.clone()))
+        obj.props[index].value = move value
+        obj.props[index].cost = costs[i]
+        i += 1
+    }
+    obj.used = used
+    let event = Event { path: obj.path.clone(), interface: PROPERTIES.clone(), member: "PropertiesChanged" }
+    event.signal_typed("sa{sv}as", [.Text(iface.clone()), .Array(move entries), .Array([])])
+}
+
 /// Update a local property (including externally read-only properties).
 /// Return the notification to send after applying the change.
 pub fn Object.update(mut obj: Object, iface: str, name: str, move value: Value) -> Outgoing fails { Error } {
@@ -147,7 +205,43 @@ priv fn property_map(obj: Object, iface: str) -> Value {
     .Array(move entries)
 }
 
+/// A validated remote write. Only Write contains an application value.
+pub enum Setter { Other, Rejected(Response), Write { interface: str, name: str, value: Value } }
+
+/// Inspect a Properties.Set call without mutating state. Other calls still go to route.
+pub fn Object.inspect_set(obj: Object, m: Message) -> Setter {
+    if m.kind != Kind.Call || m.path != obj.path || m.interface != PROPERTIES || m.member != "Set" { return .Other }
+    if m.sig != "ssv" || m.body.len() != 3 { return .Rejected(m.failure(INVALID)) }
+    let .Text(iface) = m.body[0] else { return .Rejected(m.failure(INVALID)) }
+    let .Text(key) = m.body[1] else { return .Rejected(m.failure(INVALID)) }
+    if iface != "" && !declared(obj, iface, .Interface) {
+        return .Rejected(m.failure("org.freedesktop.DBus.Error.UnknownInterface"))
+    }
+    for p in obj.props {
+        if (iface != "" && p.iface != iface) || p.name != key { continue }
+        if !p.writable { return .Rejected(m.failure("org.freedesktop.DBus.Error.PropertyReadOnly")) }
+        let .Variant { sig, inner } = m.body[2] else { return .Rejected(m.failure(INVALID)) }
+        if inner.is_empty() || sig != p.sig { return .Rejected(m.failure(INVALID)) }
+        return .Write { interface: p.iface.clone(), name: key.clone(), value: inner.get() }
+    }
+    .Rejected(m.failure("org.freedesktop.DBus.Error.UnknownProperty"))
+}
+
 priv fn handle_properties(mut obj: Object, m: Message) -> Response fails { Error } {
+    if m.member == "Set" {
+        match move obj.inspect_set(m) {
+            .Other => return m.failure(INVALID),
+            .Rejected(r) => return move r,
+            .Write { interface, name, value } => {
+                let changed = try { obj.update(interface, name, move value)? } catch {
+                    Error.Limit(_) => return m.failure("org.freedesktop.DBus.Error.LimitsExceeded"),
+                    Error.Type | Error.Mismatch { .. } | Error.Signature | Error.Name | Error.Text => return m.failure(INVALID),
+                    _ => ?,
+                }
+                return m.changed(move changed)
+            },
+        }
+    }
     let .Text(iface) = m.body[0] else { return m.failure(INVALID) }
     if iface != "" && !declared(obj, iface, .Interface) {
         return m.failure("org.freedesktop.DBus.Error.UnknownInterface")
@@ -159,19 +253,7 @@ priv fn handle_properties(mut obj: Object, m: Message) -> Response fails { Error
         if iface != "" && p.iface != iface { continue }
         let .Text(key) = m.body[1] else { return m.failure(INVALID) }
         if p.name != key { continue }
-        if m.member == "Get" {
-            return Response { reply: m.answer("v", [variant(p.sig.clone(), p.value.clone())]) }
-        }
-        if !p.writable { return m.failure("org.freedesktop.DBus.Error.PropertyReadOnly") }
-        let .Variant { sig: inner_sig, inner } = m.body[2] else { return m.failure(INVALID) }
-        if inner.is_empty() || inner_sig != p.sig { return m.failure(INVALID) }
-        let target = p.iface.clone()
-        let changed = try { obj.update(target, key, inner.get())? } catch {
-            Error.Limit(_) => return m.failure("org.freedesktop.DBus.Error.LimitsExceeded"),
-            Error.Type | Error.Mismatch { .. } | Error.Signature | Error.Name | Error.Text => return m.failure(INVALID),
-            _ => ?,
-        }
-        return Response { reply: m.answer("", []), changed: .Some(move changed) }
+        return Response { reply: m.answer("v", [variant(p.sig.clone(), p.value.clone())]) }
     }
     m.failure("org.freedesktop.DBus.Error.UnknownProperty")
 }

@@ -269,3 +269,38 @@ test "budgets follow replaced values and object overhead" {
     assert count > 0 && count * (100 + 96) < 4096 - 2048
     let _ = limits.encode(sample(SNAPSHOT.clone(), [tree.snapshot()]))?
 }
+
+test "silent refresh and atomic batch preserve property bounds" {
+    let o = Object.new("/test")?
+    o.property("org.test.A", "Ready", .Bool(false), .Read)?
+    o.property("org.test.A", "Count", .U32(0), .Read)?
+    o.refresh("org.test.A", "Count", .U32(5))?
+    assert (try o.update_many("org.test.A", [
+        Change { name: "Ready", value: .Bool(true) },
+        Change { name: "Count", value: .Text("bad") }
+    ])) is .Err(_)
+    assert o.read("org.test.A", "Ready")? is .Bool(false)
+    assert o.read("org.test.A", "Count")? is .U32(5)
+    assert (try o.update_many("org.test.A", [
+        Change { name: "Ready", value: .Bool(true) },
+        Change { name: "Ready", value: .Bool(false) }
+    ])) is .Err(.Name)
+    let signal = o.update_many("org.test.A", [
+        Change { name: "Ready", value: .Bool(true) },
+        Change { name: "Count", value: .U32(6) }
+    ])?
+    assert signal.msg.body[1] is .Array(entries) && entries.len() == 2
+    assert o.read("org.test.A", "Ready")? is .Bool(true)
+    assert o.read("org.test.A", "Count")? is .U32(6)
+}
+
+test "inspect a validated setter without applying it" {
+    let o = Object.new("/test")?
+    o.property("org.test.A", "Enabled", .Bool(false), .ReadWrite)?
+    let p = Proxy { destination: "org.test.A", path: "/test", interface: "org.test.A" }
+    let m = p.set_typed("Enabled", "b", .Bool(true)).msg
+    assert o.inspect_set(m) is .Write { value: .Bool(true), .. }
+    assert o.read("org.test.A", "Enabled")? is .Bool(false)
+    assert o.inspect_set(p.set_typed("Enabled", "s", .Text("true")).msg) is .Rejected(_)
+    assert o.inspect_set(p.get_all().msg) is .Other
+}

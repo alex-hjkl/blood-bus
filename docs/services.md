@@ -92,3 +92,30 @@ Pass the connection's limits when you customize them. A remote write then gets
 
 `annotate`, `annotate_member` and `child` add introspection data. Enable
 `Peer.GetMachineId` with `o.machine_id(bus.local_machine_id()?)?`.
+
+## Local updates and remote writes
+
+Use `o.refresh(iface, name, value)?` for a computed property whose changes
+do not emit signals. It checks the signature and object limits like `update`.
+For a coherent notification on one interface, use a nonempty batch with
+distinct names. The final object must fit the limits. Invalid batches leave
+all properties untouched. Send the returned signal once.
+
+```blood
+let o = bus.Object.new("/job")?
+o.property("org.example.Job", "Progress", .U32(0), .Read)?
+o.property("org.example.Job", "Done", .Bool(false), .Read)?
+o.refresh("org.example.Job", "Progress", .U32(90))?
+let change = o.update_many("org.example.Job", [
+    bus.Change { name: "Progress", value: .U32(100) },
+    bus.Change { name: "Done", value: .Bool(true) }
+])?
+let _ = c.send(move change, until)?
+```
+
+To defer a remote write, match `move o.inspect_set(m)` before routing.
+Pass `.Other` to normal routing, respond with the supplied response for
+`.Rejected`, and apply application policy to `.Write { interface, name, value }`.
+It checks path, interface, writability and signature without changing the table.
+Return `m.success()` to acknowledge a queued request, or `m.failure(name)` to
+decline it. Do not route the same write again. See [the player](../examples/mpris.blood).
