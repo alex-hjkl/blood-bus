@@ -3,7 +3,7 @@ namespace examples.notify
 /// Send a desktop notification, printing the server-assigned notification ID.
 pub fn main() fails { bus.Error, std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
-        let until = std.sys.Clock.now() + 5_000_000_000
+        let until = bus.timeout_ms(5000)
         let c = bus.session(until)?
         defer bus.Connection.close(move c)
         let proxy = bus.Proxy {
@@ -17,8 +17,7 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
             .Array([bus.property("urgency", "y", .Byte(1))]), .I32(-1)
         ])
         let result = c.request(move request, until)?
-        result.check()?
-        if result.sig() != "u" { fail bus.Error.Remote }
+        result.expect("Notify", "u")?
         let .U32(id) = result.body()[0] else { fail bus.Error.Type }
         std.sys.Stdio.write_out("$id\n")?
     }

@@ -44,6 +44,11 @@ priv fn property_type<T: Body>(p: Proxy, key: str) -> str fails { Error } {
     move sig
 }
 
+priv fn unpack_one<T: Body>(move value: Value) -> T fails { Error } {
+    let values: [Value; 1] = [move value]
+    Body.unpack(values)?
+}
+
 /// Read one property. T must represent exactly one complete D-Bus type.
 pub fn Connection.get_property<T: Body>(mut c: Connection, p: Proxy, key: str, until: u64) -> T
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
@@ -51,23 +56,61 @@ pub fn Connection.get_property<T: Body>(mut c: Connection, p: Proxy, key: str, u
     let reply = c.request(p.get(key.clone()), until)?
     let (sig, value) = property_reply(move reply)?
     expect_signature(key, expected, sig)?
-    let values: Vec<Value> = [move value]
-    Body.unpack(values.view_of())?
+    unpack_one<T>(move value)?
 }
 
 /// Write one property and check the empty Properties.Set reply.
 pub fn Connection.set_property<T: Body>(mut c: Connection, p: Proxy, key: str, move value: T, until: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
     let sig = property_type<T>(p, key)?
-    let values = Body.pack(move value)
-    if values.len() != 1 { fail Error.Type }
-    let item = try { values.pop()? } catch { std.NotFound {} => fail Error.Type }
+    let item = Body.pack_one(move value)?
     let reply = c.request(p.set_typed(key.clone(), move sig, move item), until)?
     reply.expect(key, "")?
 }
 
 /// Empty fields are wildcards. The identifier grammars exclude quoting characters.
-pub struct Match { sender: str = "", interface: str = "", member: str = "", path: str = "" }
+pub struct Match {
+    sender: str = "", interface: str = "", member: str = "", path: str = "",
+    sig: Option<str> = .None
+}
+
+/// Build a filter with a pinned sender, object path and exact signal signature.
+pub fn Proxy.signal_match(p: Proxy, move member: str, move sig: str) -> Match fails { Error } {
+    if !valid_bus_name(p.destination) || (!p.destination.starts_with(":") && p.destination != "org.freedesktop.DBus") ||
+        !valid_interface(p.interface) || !valid_member(member) { fail Error.Name }
+    check_path(p.path)?
+    signature(sig)?
+    Match { sender: p.destination.clone(), path: p.path.clone(), interface: p.interface.clone(), member, sig: .Some(move sig) }
+}
+
+/// Test received signal headers. Empty sender accepts any peer. Pin well-known
+/// names before matching locally. The signature is a local-only filter.
+pub fn Match.matches(rule: Match, m: Message) -> bool {
+    if m.kind != Kind.Signal { return false }
+    if rule.sender != "" {
+        if rule.sender != m.sender { return false }
+        if !rule.sender.starts_with(":") && rule.sender != "org.freedesktop.DBus" { return false }
+    }
+    if rule.sig is .Some(sig) && sig != m.sig { return false }
+    (rule.path == "" || rule.path == m.path) &&
+        (rule.interface == "" || rule.interface == m.interface) &&
+        (rule.member == "" || rule.member == m.member)
+}
+
+/// Check for a changed or invalidated property. Check sender and path separately.
+pub fn Message.changes_property(m: Message, iface: str, key: str) -> bool {
+    if m.kind != Kind.Signal || m.interface != PROPERTIES || m.member != "PropertiesChanged" ||
+       m.sig != "sa{sv}as" || m.body.len() != 3 { return false }
+    let .Text(target) = m.body[0] else { return false }
+    if target != iface { return false }
+    let .Array(changed) = m.body[1] else { return false }
+    for entry in changed {
+        if entry is .Entry(pair) && pair.len() == 2 && pair[0] is .Text(name) && name == key { return true }
+    }
+    let .Array(invalidated) = m.body[2] else { return false }
+    for item in invalidated { if item is .Text(name) && name == key { return true } }
+    false
+}
 
 /// Build a signal rule for set_match or Subscription.rules.
 pub fn Match.rule(m: Match) -> str fails { Error } {
@@ -75,6 +118,7 @@ pub fn Match.rule(m: Match) -> str fails { Error } {
        (m.interface != "" && !valid_interface(m.interface)) ||
        (m.member != "" && !valid_member(m.member)) { fail Error.Name }
     if m.path != "" { check_path(m.path)? }
+    if m.sig is .Some(sig) { signature(sig)? }
     let rule = "type='signal'"
     if m.sender != "" { rule.push(",sender='${m.sender}'") }
     if m.interface != "" { rule.push(",interface='${m.interface}'") }

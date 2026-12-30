@@ -741,3 +741,43 @@ test "reply diagnostics preserve faults and distinguish unexpected return values
     assert (try check_path("relative")) is .Err(.InvalidPath(0))
     check_path("/")?
 }
+
+test "local signal matching checks pinned senders and optional signatures" {
+    let m = Message { kind: .Signal, sender: ":1.9", path: "/app", interface: "org.test.A", member: "Tick" }
+    assert Match {}.matches(m)
+    let rule = Match { sender: ":1.9", path: "/app", interface: "org.test.A", member: "Tick", sig: .Some("") }
+    assert rule.matches(m)
+    assert !Match { sender: ":1.8" }.matches(m)
+    assert !Match { path: "/" }.matches(m)
+    assert !Match { interface: "org.test.B" }.matches(m)
+    assert !Match { member: "Other" }.matches(m)
+    m.sig = "s"
+    assert !rule.matches(m)
+    m.sender = "org.test.A"
+    assert !Match { sender: "org.test.A" }.matches(m)
+    m.sender = "org.freedesktop.DBus"
+    assert Match { sender: "org.freedesktop.DBus" }.matches(m)
+    m.kind = .Call
+    assert !Match {}.matches(m)
+}
+
+test "property signal selection checks the changed interface and both lists" {
+    let m = Message { kind: .Signal, interface: PROPERTIES.clone(), member: "PropertiesChanged",
+        sig: "sa{sv}as", body: [.Text("org.test.A"), .Array([property("Title", "s", .Text("Hi"))]), .Array([.Text("Volume")])] }
+    assert m.changes_property("org.test.A", "Title")
+    assert m.changes_property("org.test.A", "Volume")
+    assert !m.changes_property("org.test.B", "Title")
+    assert !m.changes_property("org.test.A", "Other")
+    m.sig = "s"
+    assert !m.changes_property("org.test.A", "Title")
+}
+
+test "proxy signal filters require a unique owner or the driver" {
+    let p = Proxy { destination: "org.test.Service", path: "/app", interface: "org.test.A" }
+    assert (try p.signal_match("Tick", "s")) is .Err(.Name)
+    p.destination = ":1.9"
+    let rule = p.signal_match("Tick", "s")?
+    assert rule.rule()? == "type='signal',sender=':1.9',interface='org.test.A',member='Tick',path='/app'"
+    assert rule.sig is .Some("s")
+    assert (try p.signal_match("Tick", "z")) is .Err(.Signature)
+}

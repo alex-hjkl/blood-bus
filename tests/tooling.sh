@@ -19,3 +19,17 @@ for type in h su; do
     grep -q 'unsupported argument' "$tmp/error"
     test ! -s "$tmp/code"
 done
+
+# Preserve argument names when safe and respect property access modes.
+just proxy tests/proxy.xml org.example.Bell app.bell "$tmp/out.blood"
+grep -Fq 'move message: str, move arg1: u32' "$tmp/out.blood"
+just proxy tests/proxy.xml org.mpris.MediaPlayer2.Player app.player "$tmp/out.blood"
+grep -q 'set_Settings' "$tmp/out.blood"
+if grep -Eq 'get_Settings|set_Metadata' "$tmp/out.blood"; then exit 1; fi
+
+# A bad direction should identify the declaration and leave existing output intact.
+cp "$tmp/out.blood" "$tmp/original"
+sed 's/direction="in"/direction="sideways"/' tests/proxy.xml > "$tmp/bad.xml"
+if just proxy "$tmp/bad.xml" org.example.Bell app.bell "$tmp/out.blood" 2>"$tmp/error"; then exit 1; fi
+grep -q 'Echo.*direction.*sideways' "$tmp/error"
+cmp "$tmp/original" "$tmp/out.blood"

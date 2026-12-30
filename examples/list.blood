@@ -2,12 +2,11 @@ namespace examples.list
 
 pub fn main() fails { bus.Error, std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
-        let until = std.sys.Clock.now() + 5_000_000_000
+        let until = bus.timeout_ms(5000)
         let c = bus.session(until)?
         defer bus.Connection.close(move c)
         let reply = c.request(bus.driver("ListNames", "", []), until)?
-        reply.check()?
-        if reply.sig() != "as" { fail bus.Error.Remote }
+        reply.expect("ListNames", "as")?
         let .Array(names) = reply.body()[0] else { fail bus.Error.Type }
         for item in names {
             if item is .Text(name) { std.sys.Stdio.write_out("$name\n")? }

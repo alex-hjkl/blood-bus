@@ -35,7 +35,7 @@ without touching your desktop session.
 The Blood package name is `bus`. Commit the resulting `package.lock`.
 
 ```sh
-blood pkg add github:alex-hjkl/blood-bus@v0.5.0 --name bus --allow-ffi \
+blood pkg add github:alex-hjkl/blood-bus@v0.6.0 --name bus --allow-ffi \
     --caps .Net --caps .Clock --caps .Env --caps .Fs --caps .Random
 ```
 
@@ -46,7 +46,6 @@ workspace and use the [examples manifest](examples/package.blood).
 
 ## Five-minute client and service
 
-The helpers below are available in this checkout and are newer than v0.5.0.
 To try the client here, save it as `examples/ring.blood` and change the first
 line to `namespace examples.ring`. For a separate package named `app` in the
 same workspace, use the code as shown.
@@ -106,8 +105,8 @@ close next to construction so every exit consumes the connection.
 ## API guide
 
 Run `just api` to print the public signatures and summaries from source.
-Use [just proxy](docs/calls.md#generate-a-method-proxy) to generate method
-clients from introspection XML.
+Use [just proxy](docs/calls.md#generate-a-proxy) to generate method calls,
+property accessors and signal filters from introspection XML.
 
 | Task | Functions |
 | --- | --- |

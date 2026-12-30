@@ -2,13 +2,25 @@
   <interface name="org.example.Bell">
     <method name="Ring"/>
     <method name="Echo">
-      <arg type="s"/>
-      <arg type="u" direction="in"/>
+      <arg name="message" type="s"/>
+      <arg name="until" type="u" direction="in"/>
       <arg type="s" direction="out"/>
     </method>
     <method name="Snapshot">
       <arg type="as"/>
       <arg type="a{sv}" direction="out"/>
     </method>
+  </interface>
+  <interface name="org.mpris.MediaPlayer2.Player">
+    <property name="Volume" type="d" access="readwrite"/>
+    <property name="Metadata" type="a{sv}" access="read"/>
+    <property name="Settings" type="as" access="write"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <signal name="PropertiesChanged">
+      <arg type="s"/>
+      <arg type="a{sv}"/>
+      <arg type="as"/>
+    </signal>
   </interface>
 </node>

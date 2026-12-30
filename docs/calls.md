@@ -82,18 +82,23 @@ structs. See [wire values](protocol.md#wire-values).
     c.subscribe(rule, until)?
     loop {
         let m = c.receive(until)?
-        if m.kind() == bus.Kind.Signal && m.sender() == target.destination &&
-           m.path() == target.path && m.interface() == bus.PROPERTIES &&
-           m.member() == "PropertiesChanged" && m.sig() == "sa{sv}as" { break }
+        if rule.matches(m) && m.changes_property(target.interface, "Volume") { break }
     }
     c.unsubscribe(rule, until)?
 ```
 
-Empty fields match anything. `Match.rule()` validates identifiers and paths
-before quoting them. Use its result in `Subscription.rules` for replay, or
-`set_match` for advanced raw filters. A filter does not authenticate a signal.
-Check the sender, path, interface, member and signature on receipt. Re-pin
-and rebuild a unique-sender rule if the service changes owner.
+Use `rule.matches(m)` on receipt. It checks the signal kind and every specified
+header. An empty sender accepts any peer. To identify a service, pin its owner
+and use that unique sender. Local matching rejects well-known senders other
+than the bus driver. Pin again and rebuild the rule after an ownership change.
+
+`target.signal_match("Tick", "u")?` builds a rule for a pinned proxy. Its
+signature check runs locally, including for `.Some("")` (no arguments).
+`changes_property` checks the standard signal body for a changed or invalidated
+key on the requested interface. Pair it with a rule that checks sender and path.
+
+`Match.rule()` returns the daemon filter for `Subscription.rules` replay.
+Use `set_match` for advanced raw filters.
 
 `request` queues unrelated messages for a later `receive`. It cannot serve a
 callback while it waits. A client that subscribes must also receive, or its queue
@@ -121,17 +126,19 @@ themselves. Treat remote text as untrusted.
 index with the expected and actual type codes. `Auth` names the handshake stage and
 `Limit` the exhausted resource.
 
-## Generate a method proxy
+## Generate a proxy
 
 For repeated calls, generate a Blood module from a trusted local introspection
 XML file. The generator needs Python with `dbus-python` on the development
 machine. The generated module uses only `bus` and the standard library.
 
 ```sh
-just proxy tests/proxy.xml org.example.Bell app.bell > /path/to/app/src/bell.blood
+just proxy tests/proxy.xml org.example.Bell app.bell /path/to/app/src/bell.blood
 ```
 
-Choose the namespace for your package. With the example module, the README
+The optional last argument replaces the output file atomically after successful
+generation. Omit it to print the module. Choose the namespace for your package.
+With the example module, the README
 client can call the bell as follows.
 
 ```blood
@@ -141,9 +148,19 @@ client can call the bell as follows.
     app.bell.call_Ring(mut c, bell, until)?
 ```
 
-Each `call_NAME` takes a connection, a proxy, inputs in XML order and a deadline.
-Strings, numbers and booleans use native types. Other inputs take `bus.Value`
-and use the XML signature, including for empty arrays. Multiple or complex
-outputs return a checked `bus.Message`. The generator targets synchronous
-methods on one root interface. It rejects descriptor types and methods marked
-`NoReply`. Use the property and signal helpers separately.
+The generator reads one interface from the root node.
+
+- `call_NAME` takes a connection, a proxy, inputs in XML order and a deadline.
+  Safe argument names are preserved. Missing, reserved or conflicting names
+  fall back to positional names such as `arg0`.
+- `get_NAME` and `set_NAME` follow the property's XML access mode.
+- `match_NAME` takes a pinned proxy for the signal interface and returns a
+  `bus.Match` with an exact signature. Subscribe and check it as above.
+
+Strings, numbers and booleans use native types. Other inputs and property
+values use `bus.Value` with the XML signature, including for empty arrays.
+Multiple or complex method outputs return a checked `bus.Message`. Descriptor
+types and methods marked `NoReply` are unsupported.
+
+See the [generated client fixture](../tests/fixtures/generated.blood.in) for
+an example that writes a property and receives its change signal.

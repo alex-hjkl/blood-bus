@@ -28,18 +28,16 @@ priv fn item() -> bus.Object fails { bus.Error } {
 pub fn main() fails { bus.Error, std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
         let o = item()?
-        let until = std.sys.Clock.now() + 5_000_000_000
+        let until = bus.timeout_ms(5000)
         let c = bus.session(until)?
         defer bus.Connection.close(move c)
         let watcher = bus.Proxy { destination: "org.kde.StatusNotifierWatcher",
             path: "/StatusNotifierWatcher", interface: "org.kde.StatusNotifierWatcher" }
-        let register = watcher.call("RegisterStatusNotifierItem", [.Text("/StatusNotifierItem")])?
-        let result = c.request(move register, until)?
-        result.check()?
+        c.invoke(watcher, "RegisterStatusNotifierItem", [.Text("/StatusNotifierItem")], until)?
         loop {
             let m = c.receive(std.u64.MAX)?
             if m.kind() != bus.Kind.Call { continue }
-            let deadline = std.sys.Clock.now() + 5_000_000_000
+            let deadline = bus.timeout_ms(5000)
             let routed = o.route(m)?
             if move routed is .Some(response) {
                 c.respond(m, move response, deadline)?

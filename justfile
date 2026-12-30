@@ -40,10 +40,10 @@ doctor-integration: doctor
 api:
     @blood map src --sig --docs --limit 1000
 
-# Print a Blood client for the methods of one interface in a local XML file.
+# Generate a Blood client from local XML. Optionally replace an output file atomically.
 [group('tools')]
-proxy xml interface namespace:
-    @"{{python}}" tools/proxy.py "$1" "$2" "$3"
+proxy xml interface namespace output="":
+    @"{{python}}" tools/proxy.py "$1" "$2" "$3" ${4:+--output "$4"}
 
 # Check types, ownership and lint.
 [group('verify')]

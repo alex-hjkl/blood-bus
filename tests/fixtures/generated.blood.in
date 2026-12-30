@@ -1,0 +1,24 @@
+namespace app.generated
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let until = bus.timeout_ms(5000)
+        let c = bus.session(until)?
+        defer bus.Connection.close(move c)
+        let p = bus.Proxy { destination: "org.example.Bell", path: "/bell", interface: app.bell.INTERFACE.clone() }
+        let player = c.pin(bus.Proxy { destination: "org.mpris.MediaPlayer2.blood",
+            path: "/org/mpris/MediaPlayer2", interface: app.player.INTERFACE.clone() }, until)?
+        let props = bus.Proxy { destination: player.destination.clone(),
+            path: player.path.clone(), interface: app.props.INTERFACE.clone() }
+        let rule = app.props.match_PropertiesChanged(props)?
+        c.subscribe(rule, until)?
+        app.player.set_Volume(mut c, player, 0.25, until)?
+        loop {
+            let m = c.receive(until)?
+            if rule.matches(m) && m.changes_property(player.interface, "Volume") { break }
+        }
+        c.unsubscribe(rule, until)?
+        assert app.player.get_Volume(mut c, player, until)? == 0.25
+        assert app.player.get_Metadata(mut c, player, until)? is .Array(_)
+        app.bell.call_Ring(mut c, p, until)?
+    }
+}

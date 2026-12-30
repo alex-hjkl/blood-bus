@@ -63,14 +63,14 @@ priv fn handle(mut o: bus.Object, m: bus.Message) -> bus.Response fails { bus.Er
 pub fn main() fails { bus.Error, std.sys.IoError } {
     provide { std.sys.Host, std.os.Libc } {
         let o = player()?
-        let until = std.sys.Clock.now() + 5_000_000_000
+        let until = bus.timeout_ms(5000)
         let c = bus.session(until)?
         defer bus.Connection.close(move c)
         c.claim("org.mpris.MediaPlayer2.blood", until)?
         loop {
             let m = c.receive(std.u64.MAX)?
             if m.kind() != bus.Kind.Call { continue }
-            let deadline = std.sys.Clock.now() + 5_000_000_000
+            let deadline = bus.timeout_ms(5000)
             if m.path() == PATH && m.interface() == ROOT && m.member() == "Quit" && m.sig() == "" {
                 c.respond(m, m.success(), deadline)?
                 break

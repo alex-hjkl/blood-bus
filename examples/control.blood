@@ -20,7 +20,7 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
         c.set_property(target, "Volume", 0.375f64, until)?
         loop {
             let m = c.receive(until)?
-            if m.kind() == bus.Kind.Signal && m.sender() == target.destination && m.path() == target.path && m.interface() == bus.PROPERTIES && m.member() == "PropertiesChanged" && m.sig() == "sa{sv}as" { break }
+            if rule.matches(m) && m.changes_property(target.interface, "Volume") { break }
         }
         c.unsubscribe(rule, until)?
         let volume = c.get_property<f64>(target, "Volume", until)?

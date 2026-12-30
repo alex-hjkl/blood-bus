@@ -303,3 +303,12 @@ test "reject descriptors and the reserved local namespace" {
     assert (try e.signal([])?.frame(1)) is .Err(.Header)
     assert (try Value.Array([.Byte(1)]).signature()) is .Err(.Type)
 }
+
+test "scalar property conversion avoids temporary heap storage" {
+    let before = std.perf.heap_allocs()
+    let item = Body.pack_one(42u64)?
+    let result: u64 = unpack_one<u64>(move item)?
+    assert result == 42
+    assert std.perf.heap_allocs() == before
+    assert (try Body.pack_one(Empty {})) is .Err(.Type)
+}
