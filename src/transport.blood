@@ -114,12 +114,16 @@ priv fn dequeue(mut c: Connection) -> Message fails { Error } {
     move msg
 }
 
-/// Deliver a queued frame or attempt at most one nonblocking socket read.
+/// Deliver a queued frame or try up to steps nonblocking read steps.
 /// The caller controls fairness and can yield after any Progress result.
-pub fn Connection.try_receive(mut c: Connection) -> Read
+pub fn Connection.try_receive(mut c: Connection, steps: u32 = 1) -> Read
     needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if c.calls.len() != 0 { fail Error.Busy }
-    receive_step(mut c)?
+    for _ in 0..steps.to_u64() {
+        let step = receive_step(mut c)?
+        if !(step is .Progress) { return move step }
+    }
+    .Progress
 }
 
 priv fn receive_step(mut c: Connection) -> Read needs { std.sys.Net } fails { Error, std.sys.IoError } {

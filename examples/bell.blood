@@ -10,7 +10,12 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
         defer bus.Connection.close(move c)
         c.claim("org.example.Bell", until)?
         loop {
-            let m = c.receive(std.u64.MAX)?
+            // Drain read-ahead first. A GUI would wait on c.socket() on Pending.
+            let m = match move c.try_receive(8)? {
+                .Ready(message) => move message,
+                .Progress => continue,
+                .Pending => c.receive(std.u64.MAX)?,
+            }
             if m.kind() != bus.Kind.Call { continue }
             let deadline = bus.timeout_ms(5000)
             if move bell.route(m)? is .Some(response) {

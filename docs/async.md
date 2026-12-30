@@ -64,3 +64,8 @@ error, and the next `receive` tries again.
 trusted credentials and is never chosen from the environment. The stream is not
 encrypted. Read [trust boundaries](protocol.md#transport-trust-boundaries) first
 and see the [loopback client](../tests/network.blood).
+
+For a bounded burst of reads, call `c.try_receive(8)?`. This stops at the
+first complete message, would-block or error. The default budget is one.
+A zero or exhausted budget returns `.Progress`. Schedule another pass before
+sleeping since there may already be buffered input. See [bell](../examples/bell.blood).

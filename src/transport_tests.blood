@@ -194,7 +194,10 @@ test "event loop reads never wait for the rest of a frame" {
         defer Connection.close(move c)
         let bytes = encode(sample("u", [.U32(42)]))?
         assert c.try_receive()? is .Pending
-        for i in 0..bytes.len() {
+        assert c.try_receive(0)? is .Progress
+        std.sys.Net.send(b, bytes[0..1])?
+        assert c.try_receive(2)? is .Pending
+        for i in 1..bytes.len() {
             std.sys.Net.send(b, bytes[i..i+1])?
             let step = c.try_receive()?
             if i + 1 == bytes.len() {
