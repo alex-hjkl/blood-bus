@@ -13,14 +13,17 @@ priv struct Property {
 pub struct Object {
     priv signals: Vec<Signal> = [], priv children: Vec<str> = [],
     priv machine: str = "", priv annotations: Vec<Annotation> = [],
+    priv limits: Limits, priv reserved: Cost = Cost { bytes: 0, nodes: 0 },
+    priv overhead: Cost = Cost { bytes: 0, nodes: 0 },
     priv property_depth: u64 = 3,
     priv used: Cost = Cost { bytes: 0, nodes: 0 },
     priv path: str, priv methods: Vec<Method> = [], priv props: Vec<Property> = []
 }
 
-pub fn Object.new(move path: str) -> Object fails { Error } {
-    if !valid_path(path) { fail Error.Name }
-    Object { path, methods: standard_methods() }
+pub fn Object.new(move path: str, limits: Limits = Limits {}) -> Object fails { Error } {
+    limits.check()?
+    if !valid_path(path) || path == "/org/freedesktop/DBus/Local" { fail Error.Name }
+    Object { path, limits, methods: standard_methods() }
 }
 
 // Reserve room for the standard reply/signal envelopes, the object path
@@ -28,19 +31,23 @@ pub fn Object.new(move path: str) -> Object fails { Error } {
 @derive(Copy)
 priv struct Cost { bytes: u64, nodes: u64 }
 
-priv fn measure(name: str, sig: str, v: Value, depth: u64) -> Cost fails { Error } {
+priv fn measure(name: str, sig: str, v: Value, depth: u64, limits: Limits) -> Cost fails { Error } {
     let ends = layout(sig, true)?
     let bytes: Vec<u8> = []
-    let left = MAX_VALUES
+    let left = limits.values
     // PropertiesChanged adds three levels and ObjectManager snapshots add seven.
-    put(mut bytes, sig, 0, v, depth, ends, mut left, MAX_FRAME)?
-    Cost { bytes: bytes.len() + name.len + sig.len + 32, nodes: MAX_VALUES - left + 3 }
+    put(mut bytes, sig, 0, v, depth, ends, mut left, limits.frame)?
+    Cost { bytes: bytes.len() + name.len + sig.len + 32, nodes: limits.values - left + 3 }
 }
 
-priv fn budget(path: str, used: Cost, old: Cost, new: Cost) -> Cost fails { Error } {
+priv fn budget(limits: Limits, reserved: Cost, path: str, used: Cost, old: Cost, new: Cost) -> Cost fails { Error } {
     let bytes = used.bytes - old.bytes + new.bytes
     let nodes = used.nodes - old.nodes + new.nodes
-    if bytes + path.len + 2048 > MAX_FRAME || nodes + 3 > MAX_VALUES { fail Error.Limit(.Properties) }
+    if bytes + path.len + 2048 > limits.frame || nodes + 3 > limits.values ||
+        bytes + reserved.bytes > limits.frame || nodes + reserved.nodes > limits.values ||
+        bytes + 32 > PROTOCOL_ARRAY || bytes + reserved.bytes > PROTOCOL_ARRAY {
+        fail Error.Limit(.Properties)
+    }
     Cost { bytes, nodes }
 }
 
@@ -49,8 +56,8 @@ pub fn Object.define(mut obj: Object, move iface: str, move name: str, move sig:
     for p in obj.props {
         if p.iface == iface && p.name == name { fail Error.Name }
     }
-    let cost = measure(name, sig, value, obj.property_depth)?
-    obj.used = budget(obj.path, obj.used, Cost { bytes: 0, nodes: 0 }, cost)?
+    let cost = measure(name, sig, value, obj.property_depth, obj.limits)?
+    obj.used = budget(obj.limits, obj.reserved, obj.path, obj.used, Cost { bytes: 0, nodes: 0 }, cost)?
     obj.props.push(Property { iface, name, sig, writable, value, cost })
 }
 
@@ -66,8 +73,8 @@ pub fn Object.read(obj: Object, iface: str, name: str) -> view Value from { obj 
 pub fn Object.update(mut obj: Object, iface: str, name: str, move value: Value) -> Outgoing fails { Error } {
     for p in mut obj.props {
         if p.iface == iface && p.name == name {
-            let cost = measure(name, p.sig, value, obj.property_depth)?
-            obj.used = budget(obj.path, obj.used, p.cost, cost)?
+            let cost = measure(name, p.sig, value, obj.property_depth, obj.limits)?
+            obj.used = budget(obj.limits, obj.reserved, obj.path, obj.used, p.cost, cost)?
             p.cost = cost
             let entry = property(name.clone(), p.sig.clone(), value.clone())
             p.value = move value
@@ -111,27 +118,30 @@ pub fn Object.handle(mut obj: Object, m: Message) -> Response fails { Error } {
     m.failure(UNKNOWN)
 }
 
-priv fn handle_properties(mut obj: Object, m: Message) -> Response fails { Error } {
-    let .Text(iface) = m.body[0] else { return m.failure(INVALID) }
-    let found = iface == ""
-    for spec in obj.methods {
-        if spec.interface == iface { found = true; break }
-    }
-    for spec in obj.signals { if spec.interface == iface { found = true; break } }
-    // With no interface, resolve duplicate names in registration order.
+// With no interface, resolve duplicate names in registration order.
+priv fn property_map(obj: Object, iface: str) -> Value {
     let seen = Set.new<str>()
     let entries: Vec<Value> = []
     for p in obj.props {
+        if iface == "" {
+            if seen.contains(p.name) { continue }
+            seen.insert(p.name.clone())
+        } else if iface != p.iface { continue }
+        entries.push(property(p.name.clone(), p.sig.clone(), p.value.clone()))
+    }
+    .Array(move entries)
+}
+
+priv fn handle_properties(mut obj: Object, m: Message) -> Response fails { Error } {
+    let .Text(iface) = m.body[0] else { return m.failure(INVALID) }
+    if iface != "" && !declared(obj, iface, .Interface) {
+        return m.failure("org.freedesktop.DBus.Error.UnknownInterface")
+    }
+    if m.member == "GetAll" {
+        return Response { reply: m.answer("a{sv}", [property_map(obj, iface)]) }
+    }
+    for p in obj.props {
         if iface != "" && p.iface != iface { continue }
-        found = true
-        if m.member == "GetAll" {
-            if iface == "" {
-                if seen.contains(p.name) { continue }
-                seen.insert(p.name.clone())
-            }
-            entries.push(property(p.name.clone(), p.sig.clone(), p.value.clone()))
-            continue
-        }
         let .Text(key) = m.body[1] else { return m.failure(INVALID) }
         if p.name != key { continue }
         if m.member == "Get" {
@@ -148,9 +158,7 @@ priv fn handle_properties(mut obj: Object, m: Message) -> Response fails { Error
         }
         return Response { reply: m.answer("", []), changed: .Some(move changed) }
     }
-    if !found { return m.failure("org.freedesktop.DBus.Error.UnknownInterface") }
-    if m.member != "GetAll" { return m.failure("org.freedesktop.DBus.Error.UnknownProperty") }
-    Response { reply: m.answer("a{sv}", [.Array(move entries)]) }
+    m.failure("org.freedesktop.DBus.Error.UnknownProperty")
 }
 
 pub fn Connection.respond(mut c: Connection, m: Message, move response: Response, until: u64)

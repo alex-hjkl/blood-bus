@@ -62,3 +62,23 @@ pub fn bench_records(mut b: std.perf.Bencher) -> u64 {
     }
     sum
 }
+
+priv fn populated() -> bus.Manager fails { bus.Error } {
+    let tree = bus.Manager.new("/items")?
+    for i in 0..256 {
+        let item = bus.Object.new("/items/n$i")?
+        item.property("org.test.Item", "Name", .Text("Item $i"), .Read)?
+        let _ = tree.add(move item)?
+    }
+    move tree
+}
+
+pub fn bench_snapshot_256(mut b: std.perf.Bencher) -> u64 {
+    let .Ok(tree) = try populated() else { assert false; return 0 }
+    let sum: u64 = 0
+    while b.step() {
+        let .Array(items) = tree.snapshot() else { assert false; return 0 }
+        sum += items.len()
+    }
+    sum
+}

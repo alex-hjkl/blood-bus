@@ -436,3 +436,70 @@ test "response queue is atomic under backpressure" {
         assert c.tx.len() == 1 && decode(c.tx[0].bytes)?.kind == Kind.Signal
     }
 }
+
+test "tracked calls reserve the reader until cancellation" {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        let id = c.submit(driver("ListNames", "", []), std.u64.MAX)?
+        assert try { let _ = c.try_receive()?; false } catch { Error.Busy => true, _ => ? }
+        assert try { let _ = c.receive(0)?; false } catch { Error.Busy => true, _ => ? }
+        assert try { let _ = c.request(driver("GetId", "", []), 0)?; false } catch { Error.Busy => true, _ => ? }
+        assert c.cancel(id)?
+        assert c.try_receive()? is .Pending
+    }
+}
+
+@tag("socket-seeds")
+test "seeded authentication truncation and connection cleanup" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Host } {
+        let before = std.sys.Fs.list("/proc/self/fd")?.len()
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let data = std.bytes.Bytes.with_capacity(128)
+        if seed % 2 == 0 { data.push_str("DATA\r\n") }
+        let ok = t.pick(2) == 0
+        if ok { data.push_str("OK 0123456789abcdef0123456789abcdef\r\n") }
+        for _i in 0..t.pick(if ok { 13 } else { 48 }) { data.push_byte(t.pick(256).to_u8()) }
+        if t.pick(2) == 0 { data.push_str("\r\n") }
+        try {
+            if data.len() > 0 { std.sys.Net.send(b, data)? }
+            std.sys.Net.shutdown_write(b)?
+        } catch { e => { std.sys.Net.close_quiet(move a); fail e } }
+        let failed = try {
+            let c = register(move a, "", std.sys.Clock.now() + 1_000_000_000)?
+            Connection.close(move c)
+            false
+        } catch { Error.Closed | Error.Auth(_) => true, _ => ? }
+        assert failed
+        assert std.sys.Fs.list("/proc/self/fd")?.len() == before + 1
+    }
+}
+
+@tag("socket-seeds")
+test "seeded dispatch state transitions preserve queue accounting" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.Host } {
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move b)
+        let c = attach(move a)?
+        defer Connection.close(move c)
+        c.limits.queue = 4
+        for _i in 0..(16 + seed % 16) {
+            match t.pick(5) {
+                0 | 1 => {
+                    let until = if t.pick(2) == 0 { 0u64 } else { std.u64.MAX }
+                    let submitted = try c.submit(driver("GetId", "", []), until)
+                    if submitted is .Err(e) { assert e == Error.Limit(.Queue) && c.calls.len() == 4 }
+                },
+                2 => { let _ = c.flush()? },
+                3 => { let _ = c.cancel(t.pick(c.next.to_u64()).to_u32())? },
+                _ => { assert c.dispatch()? is .Pending | .Expired(_) },
+            }
+            let bytes: u64 = 0
+            for w in c.tx { bytes += w.bytes.len() }
+            assert c.tx_bytes == bytes && c.calls.len() <= 4 && c.tx.len() <= 4
+        }
+    }
+}

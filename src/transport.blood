@@ -12,6 +12,8 @@ pub linear struct Connection {
     priv rx: std.bytes.Bytes, priv unique: str = ""
 }
 
+pub fn Connection.limits(c: Connection) -> Limits { c.limits }
+
 pub fn Connection.unique_name(c: Connection) -> view str { c.unique }
 pub fn Connection.socket(c: Connection) -> std.os.BorrowedFd from { c } { c.fd.borrow() }
 
@@ -95,6 +97,11 @@ priv fn dequeue(mut c: Connection) -> Message fails { Error } {
 /// The caller controls fairness and can yield after any Progress result.
 pub fn Connection.try_receive(mut c: Connection) -> Read
     needs { std.sys.Net } fails { Error, std.sys.IoError } {
+    if c.calls.len() != 0 { fail Error.Busy }
+    receive_step(mut c)?
+}
+
+priv fn receive_step(mut c: Connection) -> Read needs { std.sys.Net } fails { Error, std.sys.IoError } {
     if c.broken { fail Error.Closed }
     if c.queued.len() > 0 { return .Ready(dequeue(mut c)?) }
     read_step(mut c)?
@@ -103,6 +110,7 @@ pub fn Connection.try_receive(mut c: Connection) -> Read
 /// Read one message. A timeout preserves a partially received frame.
 pub fn Connection.receive(mut c: Connection, until: u64) -> Message
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if c.calls.len() != 0 { fail Error.Busy }
     if c.broken { fail Error.Closed }
     if c.queued.len() > 0 { return dequeue(mut c)? }
     read_frame(mut c, until)?
@@ -187,6 +195,7 @@ priv fn owner_id(owner: Message) -> str fails { Error } {
 /// in arrival order under the configured queue limits.
 pub fn Connection.request(mut c: Connection, move m: Outgoing, until: u64) -> Message
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Error, std.sys.IoError } {
+    if c.calls.len() != 0 { fail Error.Busy }
     if m.msg.kind != Kind.Call || (m.msg.flags & 1) != 0 { fail Error.Type }
     if !valid_bus_name(m.msg.destination) { fail Error.Name }
     if m.msg.destination != "org.freedesktop.DBus" && !m.msg.destination.starts_with(":") {
@@ -220,9 +229,7 @@ priv fn exchange(mut c: Connection, move m: Outgoing, until: u64) -> Message
     let id = c.send(move m, until)?
     loop {
         let reply = read_frame(mut c, until)?
-        let driver_reply = reply.sender == "org.freedesktop.DBus"
-        let sender_ok = reply.sender == expected || (driver_reply && reply.kind == Kind.Fault)
-        if reply.kind is .Return | .Fault && reply.reply == id && sender_ok {
+        if matches_reply(reply, id, expected) {
             return move reply
         }
         enqueue(mut c, move reply)?
@@ -237,4 +244,9 @@ priv fn enqueue(mut c: Connection, move message: Message) fails { Error } {
     c.pending += message.wire_bytes
     c.nodes += message.nodes
     c.queued.push(move message)
+}
+
+priv fn matches_reply(m: Message, id: u32, sender: str) -> bool {
+    m.reply == id && (m.kind is .Return | .Fault) &&
+        (m.sender == sender || (m.kind == Kind.Fault && m.sender == "org.freedesktop.DBus"))
 }

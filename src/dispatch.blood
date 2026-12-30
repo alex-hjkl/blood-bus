@@ -50,7 +50,7 @@ priv fn drop_write(mut c: Connection, i: u64) fails { Error } {
 pub fn Connection.cancel(mut c: Connection, id: u32) -> bool fails { Error } {
     for i in 0..c.calls.len() {
         if c.calls[i].id != id { continue }
-        let _ = try { c.calls.remove(i)? } catch { std.NotFound {} => fail Error.Closed }
+        let _ = try { c.calls.swap_remove(i)? } catch { std.NotFound {} => fail Error.Closed }
         for j in 0..c.tx.len() {
             if c.tx[j].id == id && c.tx[j].offset == 0 { drop_write(mut c, j)?; break }
         }
@@ -96,15 +96,14 @@ pub fn Connection.dispatch(mut c: Connection) -> Dispatch
     needs { std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
     if c.broken { fail Error.Closed }
     if expire(mut c)? is .Some(id) { return .Expired(id) }
-    let msg = match c.try_receive()? {
+    let msg = match receive_step(mut c)? {
         .Ready(m) => move m,
         .Pending => return .Pending,
         .Progress => return .Progress,
     }
     if msg.kind is .Return | .Fault {
         for i in 0..c.calls.len() {
-            if c.calls[i].id != msg.reply || !c.calls[i].sent { continue }
-            if msg.sender == c.calls[i].sender || (msg.sender == "org.freedesktop.DBus" && msg.kind == Kind.Fault) {
+            if c.calls[i].sent && matches_reply(msg, c.calls[i].id, c.calls[i].sender) {
                 let _ = c.cancel(msg.reply)?
                 return .Reply(move msg)
             }

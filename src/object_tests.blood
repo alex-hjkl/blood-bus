@@ -151,3 +151,44 @@ test "owned property replies preserve nested values and check the contained sign
     let fault = Message { kind: .Fault, error: "org.test.Error", body: [.Text("denied")] }
     assert (try fault.into_property("s")) is .Err(.Fault { .. })
 }
+
+test "managed byte admission covers local and remote writes and recovers on removal" {
+    let limits = Limits { frame: 4096 }
+    let tree = Manager.new("/app", limits)?
+    let a = Object.new("/app/a", limits)?
+    a.property("org.test.A", "Blob", .Bytes([]), .ReadWrite)?
+    let _ = tree.add(move a)?
+    let b = Object.new("/app/b")?
+    b.property("org.test.A", "Blob", .Bytes(std.bytes.Bytes.zeroed(900).into_vec()), .Read)?
+    let _ = tree.add(move b)?
+    let large = Value.Bytes(std.bytes.Bytes.zeroed(900).into_vec())
+    assert (try tree.update("/app/a", "org.test.A", "Blob", large.clone())) is .Err(.Limit(.Properties))
+    let p = Proxy { path: "/app/a", destination: "org.test.A", interface: "org.test.A" }
+    let call = decode(p.set("Blob", large.clone())?.frame(7)?)?
+    let .Some(response) = tree.route(call)? else { fail Error.Type }
+    assert response.reply.msg.error == "org.freedesktop.DBus.Error.LimitsExceeded"
+    let .Bytes(old) = tree.objects[0].read("org.test.A", "Blob")? else { fail Error.Type }
+    assert old.len() == 0
+    let _ = tree.remove("/app/b")?
+    let change = tree.update("/app/a", "org.test.A", "Blob", move large)?
+    let _ = limits.build(change, 2)?
+    let _ = limits.encode(sample(SNAPSHOT.clone(), [tree.snapshot()]))?
+}
+
+test "manager rejects aggregate node overflow before linking a child" {
+    let tree = Manager.new("/", Limits { values: 24 })?
+    let _ = tree.add(Object.new("/a")?)?
+    assert (try tree.add(Object.new("/b")?)) is .Err(.Limit(.Properties))
+    assert !tree.root.xml()?.contains("name='b'")
+    let _ = tree.remove("/a")?
+    let _ = tree.add(Object.new("/b")?)?
+}
+
+test "scalar bindings check wire signatures" {
+    let method = bind<u32, bool>("org.test.A", "Select")?
+    let p = Proxy { path: "/", destination: "org.test.A", interface: "org.test.A" }
+    let call = decode(method.call(p, 42)?.frame(1)?)?
+    assert call.sig == "u" && method.input(call)? == 42
+    let reply = decode(method.answer(call, true)?.reply.frame(2)?)?
+    assert reply.sig == "b" && method.result(reply)?
+}

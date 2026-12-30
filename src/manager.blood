@@ -6,8 +6,9 @@ priv const SNAPSHOT: str = "a{oa{sa{sv}}}"
 /// A rooted tree. Register parents before children and remove leaves first.
 pub struct Manager { priv root: Object, priv objects: Vec<Object> = [] }
 
-pub fn Manager.new(move path: str) -> Manager fails { Error } {
-    let root = Object.new(move path)?
+pub fn Manager.new(move path: str, limits: Limits = Limits {}) -> Manager fails { Error } {
+    let root = Object.new(move path, limits)?
+    if limits.frame < 2048 { fail Error.Limit(.Properties) }
     root.method(Method { interface: OBJECT_MANAGER.clone(), member: "GetManagedObjects", output: SNAPSHOT.clone() })?
     root.signal(Signal { interface: OBJECT_MANAGER.clone(), member: "InterfacesAdded", sig: "oa{sa{sv}}" })?
     root.signal(Signal { interface: OBJECT_MANAGER.clone(), member: "InterfacesRemoved", sig: "oas" })?
@@ -29,31 +30,31 @@ priv fn parent_path(path: str) -> (str, str) fails { Error } {
     ("/", path[1..].clone())
 }
 
-priv fn managed_interfaces(o: Object, mut left: Cost) -> Value fails { Error } {
+// A managed object's schema is fixed after insertion. Reserve the other
+// objects and all dictionary wrappers before either local or remote writes.
+priv fn reserve(tree: Manager, path: str, overhead: Cost) -> Cost {
+    let total = Cost { bytes: 2048 + tree.root.path.len + overhead.bytes, nodes: 1 + overhead.nodes }
+    for o in tree.objects {
+        if o.path == path { continue }
+        total.bytes += o.overhead.bytes + o.used.bytes
+        total.nodes += o.overhead.nodes + o.used.nodes
+    }
+    total
+}
+
+priv fn managed_interfaces(o: Object) -> Value {
     let names = interfaces(o)
-    let bytes = o.used.bytes + o.path.len + 32 + names.len() * 288
-    let nodes = o.used.nodes + 3 + names.len() * 3
-    if bytes > left.bytes || nodes > left.nodes { fail Error.Limit(.Properties) }
-    left.bytes -= bytes
-    left.nodes -= nodes
     let values: Vec<Value> = []
     for name in names {
-        let props: Vec<Value> = []
-        for p in o.props {
-            if p.iface == name { props.push(property(p.name.clone(), p.sig.clone(), p.value.clone())) }
-        }
-        values.push(.Entry([.Text(name.clone()), .Array(move props)]))
+        values.push(.Entry([.Text(name.clone()), property_map(o, name)]))
     }
     .Array(move values)
 }
 
-priv fn snapshot_budget() -> Cost { Cost { bytes: MAX_FRAME - 2048, nodes: MAX_VALUES - 1 } }
-
-pub fn Manager.snapshot(tree: Manager) -> Value fails { Error } {
-    let left = snapshot_budget()
+pub fn Manager.snapshot(tree: Manager) -> Value {
     let items: Vec<Value> = []
     for o in tree.objects {
-        let values = managed_interfaces(o, mut left)?
+        let values = managed_interfaces(o)
         items.push(.Entry([.Path(o.path.clone()), move values]))
     }
     .Array(move items)
@@ -83,12 +84,16 @@ pub fn Manager.add(mut tree: Manager, move o: Object) -> Outgoing fails { Error 
     if o.path == tree.root.path || o.children.len() != 0 { fail Error.Name }
     for old in tree.objects { if old.path == o.path { fail Error.Name } }
     o.property_depth = 7
-    for p in o.props { let _ = measure(p.name, p.sig, p.value, o.property_depth)? }
-    let left = snapshot_budget()
-    let values = managed_interfaces(o, mut left)?
-    let event = Event { path: tree.root.path.clone(), interface: OBJECT_MANAGER.clone(), member: "InterfacesAdded" }
-    let change = event.signal_typed("oa{sa{sv}}", [.Path(o.path.clone()), move values])
-    let _ = change.frame(1)?
+    o.limits = tree.root.limits
+    let names = interfaces(o)
+    o.overhead = Cost { bytes: o.path.len + 32, nodes: 3 + names.len() * 3 }
+    for name in names { o.overhead.bytes += name.len + 32 }
+    o.reserved = reserve(tree, o.path, o.overhead)
+    let zero = Cost { bytes: 0, nodes: 0 }
+    let _ = budget(o.limits, o.reserved, o.path, o.used, zero, zero)?
+    for p in o.props { let _ = measure(p.name, p.sig, p.value, o.property_depth, o.limits)? }
+    let values = managed_interfaces(o)
+    let change = tree.root.emit(OBJECT_MANAGER, "InterfacesAdded", [.Path(o.path.clone()), move values])?
     link_child(mut tree, o.path, true)?
     tree.objects.push(move o)
     move change
@@ -101,8 +106,7 @@ pub fn Manager.remove(mut tree: Manager, path: str) -> Outgoing fails { Error } 
         let names = interfaces(tree.objects[i])
         let removed: Vec<Value> = []
         for name in names { removed.push(.Text(name.clone())) }
-        let event = Event { path: tree.root.path.clone(), interface: OBJECT_MANAGER.clone(), member: "InterfacesRemoved" }
-        let change = event.signal_typed("oas", [.Path(path.clone()), .Array(move removed)])
+        let change = tree.root.emit(OBJECT_MANAGER, "InterfacesRemoved", [.Path(path.clone()), .Array(move removed)])?
         link_child(mut tree, path, false)?
         let _ = try { tree.objects.remove(i)? } catch { std.NotFound {} => fail Error.Name }
         return move change
@@ -114,12 +118,14 @@ pub fn Manager.route(mut tree: Manager, m: Message) -> Option<Response> fails { 
     if m.kind != Kind.Call { fail Error.Type }
     if m.path == tree.root.path && m.interface == OBJECT_MANAGER && m.member == "GetManagedObjects" {
         if m.sig != "" { return .Some(m.failure(INVALID)) }
-        let values = try { tree.snapshot()? } catch {
-            Error.Limit(_) => return .Some(m.failure("org.freedesktop.DBus.Error.LimitsExceeded")), _ => ?,
-        }
-        return .Some(Response { reply: m.answer(SNAPSHOT.clone(), [move values]) })
+        let values = tree.snapshot()
+        return .Some(tree.root.answer(m, [move values])?)
     }
-    for o in mut tree.objects { if o.path == m.path { return o.route(m)? } }
+    for i in 0..tree.objects.len() {
+        if tree.objects[i].path != m.path { continue }
+        if m.interface == PROPERTIES && m.member == "Set" { prepare(mut tree, i) }
+        return tree.objects[i].route(m)?
+    }
     tree.root.route(m)?
 }
 
@@ -129,6 +135,15 @@ pub fn Manager.answer(tree: Manager, m: Message, move body: Vec<Value>) -> Respo
 }
 
 pub fn Manager.update(mut tree: Manager, path: str, iface: str, name: str, move value: Value) -> Outgoing fails { Error } {
-    for o in mut tree.objects { if o.path == path { return o.update(iface, name, move value)? } }
+    for i in 0..tree.objects.len() {
+        if tree.objects[i].path != path { continue }
+        prepare(mut tree, i)
+        return tree.objects[i].update(iface, name, move value)?
+    }
     fail Error.Name
+}
+
+priv fn prepare(mut tree: Manager, i: u64) {
+    let reserved = reserve(tree, tree.objects[i].path, tree.objects[i].overhead)
+    tree.objects[i].reserved = reserved
 }

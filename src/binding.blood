@@ -64,3 +64,93 @@ impl Body for str {
         text.clone()
     }
 }
+
+impl Body for bool {
+    fn wire_type(witness: Option<Self>) -> str { "b" }
+    fn pack(move value: Self) -> Vec<Value> { [.Bool(value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .Bool(x) = values[0] else { fail Error.Type }
+        x
+    }
+}
+
+impl Body for u32 {
+    fn wire_type(witness: Option<Self>) -> str { "u" }
+    fn pack(move value: Self) -> Vec<Value> { [.U32(value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .U32(x) = values[0] else { fail Error.Type }
+        x
+    }
+}
+
+impl Body for i32 {
+    fn wire_type(witness: Option<Self>) -> str { "i" }
+    fn pack(move value: Self) -> Vec<Value> { [.I32(value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .I32(x) = values[0] else { fail Error.Type }
+        x
+    }
+}
+
+impl Body for i64 {
+    fn wire_type(witness: Option<Self>) -> str { "x" }
+    fn pack(move value: Self) -> Vec<Value> { [.I64(value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .I64(x) = values[0] else { fail Error.Type }
+        x
+    }
+}
+
+impl Body for u64 {
+    fn wire_type(witness: Option<Self>) -> str { "t" }
+    fn pack(move value: Self) -> Vec<Value> { [.U64(value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .U64(x) = values[0] else { fail Error.Type }
+        x
+    }
+}
+
+impl Body for f64 {
+    fn wire_type(witness: Option<Self>) -> str { "d" }
+    fn pack(move value: Self) -> Vec<Value> { [.Double(value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .Double(x) = values[0] else { fail Error.Type }
+        x
+    }
+}
+
+impl Body for u8 {
+    fn wire_type(witness: Option<Self>) -> str { "y" }
+    fn pack(move value: Self) -> Vec<Value> { [.Byte(value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .Byte(x) = values[0] else { fail Error.Type }
+        x
+    }
+}
+
+impl Body for u16 {
+    fn wire_type(witness: Option<Self>) -> str { "q" }
+    fn pack(move value: Self) -> Vec<Value> { [.U16(value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .U16(x) = values[0] else { fail Error.Type }
+        x
+    }
+}
+
+impl Body for i16 {
+    fn wire_type(witness: Option<Self>) -> str { "n" }
+    fn pack(move value: Self) -> Vec<Value> { [.I16(value)] }
+    fn unpack(values: [Value]) -> Self fails { Error } {
+        if values.len != 1 { fail Error.Type }
+        let .I16(x) = values[0] else { fail Error.Type }
+        x
+    }
+}

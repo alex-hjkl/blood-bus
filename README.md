@@ -24,14 +24,31 @@ The installer verifies the release archive's SHA-256. If Blood 0.0.27 is already
 | `make check` | Compiler checks including ownership, effects, capabilities and lint |
 | `make test` | Development and optimized tests |
 | `make safety` | Both guard directions, ASan, UBSan and TSan |
-| `make fuzz FUZZ=10000` | Blood VM search per tape target. Replay failures with `blood test --replay TOKEN` |
+| `make fuzz FUZZ=10000` | VM fuzz cases per codec target and native seeds per socket target |
 | `make examples` | Build the five examples and verification tools under `bin/` |
 | `make interop` | Build and test using a fresh `dbus-run-session` with a 30-second outer timeout |
-| `make bench` | Optimized statistical codec benchmarks |
+| `make bench` | Optimized statistical codec and managed tree benchmarks |
 | `make verify` | All of the above |
+| `make extended` | Pipeline on dbus-broker and cookie authentication on a loopback dbus-daemon |
 | `make desktop` | Optional read-only GetCapabilities on an already running desktop notification service |
 
 The library stays a standalone package so the compiler pin lives in its manifest. Blood disallows pins on workspace members. [The example builder](scripts/examples.sh) copies the sources into a temporary workspace, moves the pin to that workspace's root, then builds a separate consumer. It removes the workspace on exit. Use `scripts/examples.sh --dev && scripts/interop.sh` for dev interoperability.
+
+For the extended tests on Ubuntu, install `libnss-wrapper` and put `dbus-broker` on PATH. The following commands extract the broker locally so the desktop bus stays unchanged.
+
+```sh
+sudo apt-get install libnss-wrapper
+apt-get download dbus-broker
+dpkg-deb -x dbus-broker_*.deb .tools/broker
+PATH="$PWD/.tools/broker/usr/bin:$PATH" make extended
+```
+
+## Version 0.4
+
+- Pass `c.limits()` as the second argument to `Object.new` or `Manager.new` when using a custom connection policy. Both constructors default to the standard limits. A manager applies its own policy to objects it accepts.
+- A manager now checks the full snapshot budget before adding objects or changing properties. Local overflow raises `Error.Limit`. Remote writes return `LimitsExceeded` and preserve the original value. Remove the trailing `?` from calls to `tree.snapshot()`.
+- While tracked calls remain, `receive`, `try_receive` and `request` return `Error.Busy`. Drive `dispatch` until the last reply, expiry or cancellation. [The pipeline test](checks/pipeline.blood) shows reverse-order replies, backpressure and disconnect handling.
+- Use `o.emit(iface, member, values)?` to build a signal from its declaration. The encoder checks the body against the declared signature.
 
 ## Version 0.3
 
@@ -110,7 +127,7 @@ The application owns the object registry, access decisions, method behavior and 
 
 ## Typed methods and object trees
 
-Use `bus.bind<str, str>("org.example.Item", "Echo")?` on both sides. Call `declare` to register the method, `input` to decode a routed call and `answer` to supply a typed result. Clients use `call` followed by `result` on the matching response. The library implements `bus.Body` for `str` and `bus.Empty`. Implement it on an application record with a signature, packer and checked unpacker for other argument lists. The wire encoder still validates the packed values.
+Use `bus.bind<str, str>("org.example.Item", "Echo")?` on both sides. Call `declare` to register the method, `input` to decode a routed call and `answer` to supply a typed result. Clients use `call` followed by `result` on the matching response. The library implements `bus.Body` for `bus.Empty`, `str`, `bool`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `u64` and `f64`. Implement it on an application record with a signature, packer and checked unpacker for other argument lists. The wire encoder still validates the packed values.
 
 Declare custom signals with `Object.signal`, child names with `child` and metadata with `annotate` or `annotate_member`. Enable Peer.GetMachineId with `o.machine_id(bus.local_machine_id()?)?` or pass a trusted machine ID. For a managed subtree use `Manager.new`, add objects in parent-first order and send the signal returned by each `add` or `remove`. Its `route` handles discovery and standard calls. Use `Proxy.managed()` to request a snapshot. [The integration service](checks/managed.blood) combines these APIs.
 

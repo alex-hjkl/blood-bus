@@ -159,8 +159,9 @@ pub fn Object.annotate(mut o: Object, move interface: str, move name: str, move 
 priv fn declared(o: Object, iface: str, target: Target) -> bool {
     match target {
         .Interface => {
-            let names = interfaces(o)
-            for item in names { if item == iface { return true } }
+            for p in o.props { if p.iface == iface { return true } }
+            for m in o.methods { if m.interface == iface { return true } }
+            for event in o.signals { if event.interface == iface { return true } }
         },
         .Method(key) => { for m in o.methods { if m.interface == iface && m.member == key { return true } } },
         .Property(key) => { for p in o.props { if p.iface == iface && p.name == key { return true } } },
@@ -206,4 +207,15 @@ pub fn local_machine_id() -> str needs { std.sys.Fs } fails { Error, std.sys.IoE
     let id = try { bytes.to_str_range(0, 32)? } catch { std.Malformed { .. } => fail Error.Address }
     check_guid(id)?
     move id
+}
+
+/// Build a declared signal from the same signature exposed by Introspect.
+pub fn Object.emit(o: Object, iface: str, member: str, move body: Vec<Value>) -> Outgoing fails { Error } {
+    for spec in o.signals {
+        if spec.interface == iface && spec.member == member {
+            let event = Event { path: o.path.clone(), interface: iface.clone(), member: member.clone() }
+            return event.signal_typed(spec.sig.clone(), move body)
+        }
+    }
+    fail Error.Name
 }

@@ -1,0 +1,80 @@
+namespace demo.pipeline
+
+/// Hold every response until the entire batch has arrived, then reply in
+/// reverse order. Cancellation happens after the service received the call.
+pub fn main() fails { bus.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let until = std.sys.Clock.now() + 10_000_000_000
+        let .Some(addr) = std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") else { fail bus.Error.Address }
+        let limits = bus.Limits { queue: 8 }
+        let c = limits.connect(addr, until)?
+        defer bus.Connection.close(move c)
+        let service = bus.session(until)?
+        defer bus.Connection.close(move service)
+        let p = bus.Proxy { destination: service.unique_name().to_owned(), path: "/test", interface: "org.test.Queue" }
+        let echo = bus.bind<u32, u32>("org.test.Queue", "Echo")?
+        let start = std.sys.Clock.now()
+        for _round in 0..100 {
+            let ids: Vec<u32> = []
+            for i in 0..8u32 { ids.push(c.submit(echo.call(p, i)?, until)?) }
+            assert (try c.submit(echo.call(p, 9)?, until)) is .Err(.Limit(.Queue))
+            while c.wants_write() { assert std.sys.Clock.now() < until; let _ = c.flush()? }
+            let calls: Vec<bus.Message> = []
+            while calls.len() < 8 {
+                let m = service.receive(until)?
+                if m.kind() is .Call { calls.push(move m) }
+            }
+            assert c.cancel(ids[3])?
+            let n: u64 = 8
+            while n > 0 {
+                n -= 1
+                let value = echo.input(calls[n])?
+                assert value == n.to_u32()
+                service.respond(calls[n], echo.answer(calls[n], value)?, until)?
+            }
+            let count: u64 = 8
+            while count > 0 {
+                assert std.sys.Clock.now() < until
+                match c.dispatch()? {
+                    .Reply(m) => {
+                        count -= 1
+                        assert count != 3 && m.reply() == ids[count] && echo.result(m)? == count.to_u32()
+                    },
+                    .Incoming(m) => {
+                        if m.kind() is .Signal { continue }
+                        count -= 1
+                        assert count == 3 && m.reply() == ids[count]
+                    },
+                    .Expired(_) => fail bus.Error.Timeout,
+                    _ => continue,
+                }
+            }
+            assert c.next_deadline() is .None
+        }
+        let elapsed = std.sys.Clock.now() - start
+        let dropped = disconnect(mut c, until)?
+        loop {
+            assert std.sys.Clock.now() < until
+            match c.dispatch()? {
+                .Reply(m) => {
+                    assert m.reply() == dropped && m.kind() is .Fault && m.sender() == "org.freedesktop.DBus"
+                    break
+                },
+                .Expired(_) => fail bus.Error.Timeout,
+                _ => continue,
+            }
+        }
+        std.sys.Stdio.write_out("800 pipelined calls, reverse replies and cancellation, mean ${elapsed / 800} ns per call\n")?
+    }
+}
+
+/// Closing the destination with an unanswered call produces a driver fault.
+priv fn disconnect(mut c: bus.Connection, until: u64) -> u32
+    needs { std.os.Libc, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll } fails { bus.Error, std.sys.IoError } {
+    let peer = bus.session(until)?
+    defer bus.Connection.close(move peer)
+    let target = bus.Proxy { destination: peer.unique_name().to_owned(), path: "/", interface: "org.test.Queue" }
+    let id = c.submit(target.call("Drop", [])?, until)?
+    while c.wants_write() { assert std.sys.Clock.now() < until; let _ = c.flush()? }
+    loop { if peer.receive(until)?.kind() is .Call { return id } }
+}

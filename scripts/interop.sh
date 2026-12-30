@@ -5,6 +5,7 @@ if [[ ${1:-} != isolated ]]; then
 fi
 
 bin/list | grep -Fx org.freedesktop.DBus
+bin/pipeline
 /usr/bin/python3 scripts/differential.py
 /usr/bin/python3 scripts/backlog.py
 /usr/bin/python3 scripts/network.py

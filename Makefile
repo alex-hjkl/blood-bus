@@ -1,4 +1,4 @@
-.PHONY: desktop consumer check test safety fuzz examples interop bench verify
+.PHONY: extended desktop consumer check test safety fuzz examples interop bench verify
 check:
 	blood check
 	blood lint
@@ -16,7 +16,8 @@ safety:
 
 FUZZ ?= 5000
 fuzz:
-	blood test --fuzz $(FUZZ)
+	blood test --skip-tag socket-seeds --fuzz $(FUZZ)
+	blood test --tag socket-seeds --engine native --seeds $(FUZZ)
 
 examples:
 	scripts/examples.sh --release
@@ -32,5 +33,9 @@ bench:
 
 consumer:
 	scripts/consumer.sh
+
+extended: examples
+	timeout 20 /usr/bin/python3 scripts/broker.py
+	timeout 15 /usr/bin/python3 scripts/tcp-daemon.py
 
 verify: consumer check test safety fuzz interop bench

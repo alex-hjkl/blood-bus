@@ -8,7 +8,7 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
         let until = std.sys.Clock.now() + 10_000_000_000
         let c = policy.open(until)?
         defer bus.Connection.close(move c)
-        let tree = bus.Manager.new("/app")?
+        let tree = bus.Manager.new("/app", c.limits())?
         let o = bus.Object.new("/app/item")?
         o.machine_id(bus.local_machine_id()?)?
         let echo = bus.bind<str, str>("org.example.Item", "Echo")?
