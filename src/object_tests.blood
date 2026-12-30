@@ -134,3 +134,20 @@ test "typed binding checks both sides of a method" {
     let _ = b.result(reply)?
     assert (try b.input(reply)) is .Err(.Type)
 }
+
+test "owned property replies preserve nested values and check the contained signature" {
+    let m = Message { kind: .Return, serial: 2, reply: 1, sig: "v",
+        body: [variant("a{sv}", .Array([property("Title", "s", .Text("Night Bus"))]))] }
+    let reply = decode(encode(m)?)?
+    let before = std.perf.heap_allocs()
+    let .Array(entries) = reply.into_property("a{sv}")? else { fail Error.Type }
+    assert std.perf.heap_allocs() == before
+    let .Entry(pair) = entries[0] else { fail Error.Type }
+    assert pair[0] is .Text("Title")
+    let .Variant { inner, .. } = pair[1] else { fail Error.Type }
+    assert inner.view() is .Text("Night Bus")
+    m.body = [variant("as", .Array([]))]
+    assert (try m.into_property("au")) is .Err(.Type)
+    let fault = Message { kind: .Fault, error: "org.test.Error", body: [.Text("denied")] }
+    assert (try fault.into_property("s")) is .Err(.Fault { .. })
+}

@@ -22,10 +22,7 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
         }
         c.set_match(move rule, false, until)?
         let reply = c.request(target.get("Volume"), until)?
-        reply.check()?
-        if reply.sig() != "v" { fail bus.Error.Remote }
-        let .Variant { inner, .. } = reply.body()[0] else { fail bus.Error.Type }
-        let .Double(volume) = inner.view() else { fail bus.Error.Type }
+        let .Double(volume) = reply.into_property("d")? else { fail bus.Error.Type }
         std.sys.Stdio.write_out("$volume\n")?
     }
 }

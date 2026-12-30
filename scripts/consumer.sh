@@ -13,7 +13,7 @@ sed -n '/^```blood$/,/^```$/p' README.md | sed '1d;$d' > "$work/app/main.blood"
 cat > "$work/app/package.blood" <<MANIFEST
 Package {
     name: "app"
-    toolchain: "0.0.26"
+$(grep "toolchain:" "$work/lib/package.blood")
     caps: [.Net, .Clock, .Env, .Fs, .Random]
     ffi: .Some { value: Ffi {} }
     deps: [Dep { name: "bus", allow_ffi: true, source: .Git { url: "file://$work/lib", rev: "$rev" }, caps: [.Net, .Clock, .Env, .Fs, .Random] }]

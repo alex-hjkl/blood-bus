@@ -1,8 +1,8 @@
 # blood-bus
 
-A Linux D-Bus library in Blood. Import the package as `bus`. The library has no package dependencies, application runtime, custom FFI, background worker, or event loop. The standalone [package manifest](package.blood) pins [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26).
+A Linux D-Bus library in Blood. Import the package as `bus`. The library has no package dependencies, application runtime, custom FFI, background worker, or event loop. The standalone [package manifest](package.blood) pins [Blood 0.0.27](https://github.com/anomalyco/blood/releases/tag/v0.0.27).
 
-**Review status** — This is an initial implementation for local desktop buses. It has not had an independent audit. Blood's own [release README](https://github.com/anomalyco/blood/blob/v0.0.26/README.md) describes the compiler as pre-alpha and notes gaps in ownership checking. See the [support matrix and limits](PROTOCOL.md) and [local verification record](VERIFICATION.md) before deploying.
+**Review status** — This is an initial implementation for local desktop buses. It has not had an independent audit. Blood's own [release README](https://github.com/anomalyco/blood/blob/v0.0.27/README.md) describes the compiler as pre-alpha and notes gaps in ownership checking. See the [support matrix and limits](PROTOCOL.md) and [local verification record](VERIFICATION.md) before deploying.
 
 ## Build and verify
 
@@ -16,7 +16,7 @@ export PATH="$PWD/.tools:$PATH" BLOOD_CC=clang-18
 BLOOD_NO_VERDICT_CACHE=1 make verify
 ```
 
-The installer verifies the release archive's SHA-256. If Blood 0.0.26 is already on PATH, skip the installer. Only Linux x86-64 has been exercised here.
+The installer verifies the release archive's SHA-256. If Blood 0.0.27 is already on PATH, skip the installer. Only Linux x86-64 has been exercised here.
 
 | Command | Coverage |
 | --- | --- |
@@ -75,7 +75,7 @@ pub fn main() fails { bus.Error, std.sys.IoError } {
 - `session` reads `DBUS_SESSION_BUS_ADDRESS`. `system` reads `DBUS_SYSTEM_BUS_ADDRESS` with a default of `unix:path=/run/dbus/system_bus_socket`. `connect` takes an explicit address. `register` consumes an already connected, unauthenticated Unix stream.
 - Use absolute deadlines from `std.sys.Clock.now()` in nanoseconds. A deadline spans every transfer in the operation. The initial dial fails promptly with an I/O error if the Unix listener backlog is full. A read timeout retains partial bytes. Reconnect after write failure, decoding failure, queue overflow or disconnect. A timeout does not cancel a remote operation. Avoid blind retries of side effects.
 - `request` returns the complete reply. Inspect `kind()`, `error()`, `sig()` and `body()`. A remote error is a `Kind.Fault` message. Protocol failures raise `bus.Error`, system failures raise `std.sys.IoError`. For well-known services, `request` first resolves and pins the owner. This adds a driver round trip and can return a lookup or activation error before the method is sent. Pass a known unique destination to skip resolution. For repeated calls use `let pinned = c.pin(proxy, until)?`. This resolves an existing owner once, without activation. Pin again after an owner change.
-- Use `proxy.get("Volume")`, `proxy.get_all()` and `proxy.set("Volume", .Double(0.5))?` to build property calls. `bus.driver` builds standard daemon calls. `set_match` adds or removes a literal match rule. Validate the received sender, path, interface, member and signature for your application.
+- Use `proxy.get("Volume")` and consume the reply with `reply.into_property("d")?` to check the contained signature and take ownership of the value. Use `proxy.get_all()` and `proxy.set("Volume", .Double(0.5))?` to build property calls. `bus.driver` builds standard daemon calls. `set_match` adds or removes a literal match rule. Validate the received sender, path, interface, member and signature for your application.
 - For interleaved calls and services, use `send` and `receive`. Match the returned serial against `reply()` on returns and errors. The synchronous `request` queues unrelated traffic, so it cannot service a reentrant callback while waiting. A single owner must drive each connection. A borrowed socket is available through `socket()`. Use `try_receive()` until `.Pending` before waiting for readability. Process `.Ready(m)` and retry on `.Progress`, yielding to other work as needed. Each step attempts at most one nonblocking read. Sends can wait for writability. The pure codec is available for applications supplying their own transport.
 
 ## Scheduling calls without blocking

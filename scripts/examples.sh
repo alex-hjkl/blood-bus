@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Workspace members cannot carry a toolchain pin in Blood 0.0.26.
+# Workspace members cannot carry a toolchain pin in Blood 0.0.27.
 # Preserve the standalone release manifest and move its pin to a temporary root.
 root=$PWD
 work=$(mktemp -d)
